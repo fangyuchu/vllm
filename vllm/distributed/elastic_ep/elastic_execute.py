@@ -77,50 +77,6 @@ def can_reuse_fused_moe_kernel(parallel_config: ParallelConfig) -> bool:
     return parallel_config.all2all_backend == "nixl_ep"
 
 
-def batch_transfer_weights(
-    model: nn.Module,
-    is_sender: bool,
-    peer_rank: int,
-    dp_group: StatelessGroupCoordinator,
-    expert_weights: Sequence[Iterable[torch.Tensor]],
-) -> None:
-    device_comm = dp_group.device_communicator
-    if device_comm is None:
-        raise ValueError("No device communicator found")
-
-    expert_weights_set = set()
-    for weight_group in expert_weights:
-        for weight in weight_group:
-            expert_weights_set.add(weight.data_ptr())
-
-    state_dict = model.state_dict()
-    all_params = []
-
-    for name, param in state_dict.items():
-        if name.endswith("expert_map") or name.find("._shared_experts") != -1:
-            continue
-        if param.data_ptr() not in expert_weights_set:
-            all_params.append(param.data)
-
-    assert len(all_params) > 0
-    p2p_ops = []
-    for param in all_params:
-        # PyNccl transfers flat memory and does not honor tensor strides.
-        transfer_param = param.contiguous()
-        op = object.__new__(P2POp)
-        op.op = torch.distributed.isend if is_sender else torch.distributed.irecv
-        op.tensor = transfer_param
-        op.group_peer = peer_rank
-        p2p_ops.append(op)
-        if transfer_param is not param:
-            device_comm.batch_isend_irecv(p2p_ops)
-            p2p_ops.clear()
-            if not is_sender:
-                param.copy_(transfer_param)
-    if p2p_ops:
-        device_comm.batch_isend_irecv(p2p_ops)
-
-
 def broadcast_expert_mapping(
     physical_to_logical: torch.Tensor | None,
     dp_group: StatelessGroupCoordinator,
@@ -174,7 +130,7 @@ class ElasticEPScalingExecutor:
             self.worker.vllm_config.parallel_config,
         )
 
-    def _batch_transfer_weights(
+    def _transfer_non_expert_weights(
         self,
         model: nn.Module,
         is_sender: bool,
@@ -182,41 +138,64 @@ class ElasticEPScalingExecutor:
         dp_group: StatelessGroupCoordinator,
         expert_weights: Sequence[Iterable[torch.Tensor]],
     ) -> None:
-        """Backend hook: transfer the non-expert weights to a scale-up peer."""
-        batch_transfer_weights(
-            model=model,
-            is_sender=is_sender,
-            peer_rank=peer_rank,
-            dp_group=dp_group,
-            expert_weights=expert_weights,
-        )
+        """Transfer model weights excluding routed experts to or from a peer.
 
-    def _create_backend_standby_groups(
+        Used by existing and joining workers during scale-up. `peer_rank`
+        is relative to `dp_group`; `is_sender` selects send or receive.
+        Routed-expert weights are redistributed separately by EPLB.
+        """
+        device_comm = dp_group.device_communicator
+        if device_comm is None:
+            raise ValueError("No device communicator found")
+
+        expert_weights_set = set()
+        for weight_group in expert_weights:
+            for weight in weight_group:
+                expert_weights_set.add(weight.data_ptr())
+
+        state_dict = model.state_dict()
+        all_params = []
+
+        for name, param in state_dict.items():
+            if name.endswith("expert_map") or name.find("._shared_experts") != -1:
+                continue
+            if param.data_ptr() not in expert_weights_set:
+                all_params.append(param.data)
+
+        assert len(all_params) > 0
+        p2p_ops = []
+        for param in all_params:
+            # PyNccl transfers flat memory and does not honor tensor strides.
+            transfer_param = param.contiguous()
+            op = object.__new__(P2POp)
+            op.op = torch.distributed.isend if is_sender else torch.distributed.irecv
+            op.tensor = transfer_param
+            op.group_peer = peer_rank
+            p2p_ops.append(op)
+            if transfer_param is not param:
+                device_comm.batch_isend_irecv(p2p_ops)
+                p2p_ops.clear()
+                if not is_sender:
+                    param.copy_(transfer_param)
+        if p2p_ops:
+            device_comm.batch_isend_irecv(p2p_ops)
+
+    def _prepare_standby_groups(
         self,
         reconfig_request: ReconfigureDistributedRequest,
-        new_dp_size: int,
-        new_world_size_across_dp: int,
+        use_all2all: bool,
     ) -> None:
-        """Backend hook: create backend-specific standby groups.
-
-        Called right after the upstream world/dp/ep/eplb standby groups so the
-        rendezvous order matches the new worker's boot order.
-        """
-
-    def _expert_load_view(self, eplb_model_state) -> torch.Tensor:
-        """Backend hook: load tensor handed to ``model.set_eplb_state``."""
-        return eplb_model_state.expert_load_pass_buffer
-
-    def _on_topology_switched(
-        self,
-        retired_groups: tuple[GroupCoordinator | None, ...],
-        moe_modules: list[nn.Module],
-    ) -> tuple[GroupCoordinator | None, ...]:
-        """Backend hook: run after the standby groups become active."""
-        return retired_groups
-
-    def _after_scale_down_reshuffle(self) -> None:
-        """Backend hook: run after the scale-down EPLB reshuffle."""
+        """Create inactive communication groups for the requested DP size."""
+        new_dp_size = reconfig_request.new_data_parallel_size
+        parallel_config = self.worker.vllm_config.parallel_config
+        create_standby_groups(
+            new_dp_size=new_dp_size,
+            new_world_size_across_dp=parallel_config.world_size * new_dp_size,
+            master_ip=reconfig_request.new_data_parallel_master_ip,
+            coord_store_port=reconfig_request.coord_store_port,
+            use_all2all=use_all2all,
+            enable_eplb=parallel_config.enable_eplb,
+        )
 
     @contextmanager
     def _suppress_eplb(self) -> Generator[None]:
@@ -322,20 +301,7 @@ class ElasticEPScalingExecutor:
         self.reconfig_request = reconfig_request
         new_dp_size = reconfig_request.new_data_parallel_size
         old_dp_size = get_dp_group().world_size
-        parallel_config = self.worker.vllm_config.parallel_config
-        world_size = parallel_config.world_size
-        new_world_size_across_dp = world_size * new_dp_size
-        create_standby_groups(
-            new_dp_size=new_dp_size,
-            new_world_size_across_dp=new_world_size_across_dp,
-            master_ip=reconfig_request.new_data_parallel_master_ip,
-            coord_store_port=reconfig_request.coord_store_port,
-            use_all2all=use_all2all,
-            enable_eplb=parallel_config.enable_eplb,
-        )
-        self._create_backend_standby_groups(
-            reconfig_request, new_dp_size, new_world_size_across_dp
-        )
+        self._prepare_standby_groups(reconfig_request, use_all2all)
         standby_ep_group = get_standby_ep_group()
         assert standby_ep_group is not None
         all2all_manager = get_ep_all2all_manager(standby_ep_group)
@@ -399,7 +365,7 @@ class ElasticEPScalingExecutor:
 
         model = self.worker.model_runner.get_model()
         for new_worker_rank in sorted(ranks_to_send):
-            self._batch_transfer_weights(
+            self._transfer_non_expert_weights(
                 model=model,
                 is_sender=True,
                 peer_rank=new_worker_rank,
@@ -607,7 +573,7 @@ class ElasticEPScalingExecutor:
         model.expert_weights = []
         with set_current_vllm_config(self.worker.vllm_config):
             model.set_eplb_state(
-                self._expert_load_view(eplb_model_state),
+                eplb_model_state.expert_load_pass_buffer,
                 eplb_model_state.logical_to_physical_map,
                 eplb_model_state.logical_replica_count,
             )
@@ -629,7 +595,7 @@ class ElasticEPScalingExecutor:
         eplb_state.update_communicator(model_config, self._prepared_eplb_communicator)
         self._prepared_eplb_communicator = None
 
-        return self._on_topology_switched(retired_groups, moe_modules)
+        return retired_groups
 
     def _perform_eplb_reshuffle(
         self,
@@ -683,7 +649,6 @@ class ElasticEPScalingExecutor:
 
     def commit_scale_down(self, new_dp_size: int, removing: bool) -> None:
         self.perform_scale_down_eplb_reshuffle(new_dp_size)
-        self._after_scale_down_reshuffle()
         if removing:
             self.switch_and_remove()
         else:
@@ -741,7 +706,7 @@ class ElasticEPScalingExecutor:
             for module in model.modules()
             if is_moe_layer(module)
         ]
-        self._batch_transfer_weights(
+        self._transfer_non_expert_weights(
             model=model,
             is_sender=False,
             peer_rank=sender_rank,
