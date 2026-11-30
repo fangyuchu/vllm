@@ -47,13 +47,13 @@ class DictStore:
         self.values[key] = value
 
 
-def test_external_elastic_ep_visible_epoch_has_bootstrap_and_phase(monkeypatch):
+@pytest.mark.parametrize("existing_ranks", [[0, 1], [1, 2]])
+def test_external_elastic_ep_visible_epoch(monkeypatch, existing_ranks):
     client = SimpleNamespace(
         vllm_config=SimpleNamespace(
             parallel_config=SimpleNamespace(
-                data_parallel_master_port=12345,
-                _data_parallel_master_port_list=[12346, 12347],
-                _data_parallel_master_rank=0,
+                data_parallel_master_ip="127.0.0.1",
+                _data_parallel_master_rank=existing_ranks[0],
             )
         )
     )
@@ -63,14 +63,20 @@ def test_external_elastic_ep_visible_epoch_has_bootstrap_and_phase(monkeypatch):
     monkeypatch.setattr(
         coordinator, "_setup_reconfig_bootstrap", lambda: ("127.0.0.1", 12348)
     )
-    epoch, bootstrap = coordinator._prepare_reconfig_bootstrap(control_store, 3, [0, 1])
+    epoch, bootstrap = coordinator._prepare_reconfig_bootstrap(
+        control_store, 3, existing_ranks
+    )
 
-    for store in (control_store, reconfig_store):
+    bootstrap_key = coordinator.key(epoch, "bootstrap")
+    has_rank_zero = 0 in existing_ranks
+    expected_bootstrap = msgspec.msgpack.encode(bootstrap) if has_rank_zero else None
+    assert control_store.values.get(bootstrap_key) == expected_bootstrap
+    assert (coordinator.reconfig_store_ref is not None) == has_rank_zero
+    assert not reconfig_store.check([bootstrap_key])
+    stores = (control_store, reconfig_store) if has_rank_zero else (control_store,)
+    for store in stores:
         # DictStore preserves insertion order: metadata must precede the epoch.
         assert list(store.values)[-1] == coordinator.key("current_epoch")
-        assert store.get(coordinator.key(epoch, "bootstrap")) == msgspec.msgpack.encode(
-            bootstrap
-        )
         assert store.get(coordinator.key(epoch, "phase")) == b"preparing"
         assert store.get(coordinator.key("current_epoch")) == epoch.encode()
         monkeypatch.setattr(
