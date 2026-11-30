@@ -18,7 +18,6 @@ import zmq
 from vllm.logger import init_logger
 from vllm.utils.network_utils import (
     get_ip,
-    get_open_zmq_inproc_path,
     make_zmq_socket,
     zmq_socket_ctx,
 )
@@ -53,13 +52,6 @@ class ExternalElasticEPScalePhase(str, enum.Enum):
     COMMITTING = "committing"
     FAILED = "failed"
     COMPLETED = "completed"
-
-
-@dataclass
-class ExternalElasticEPScaleUpHandshakeMetadata:
-    engine_metadata: EngineHandshakeMetadata
-    num_redundant_experts: int
-    elastic_ep_max_dp_size: int
 
 
 def create_scale_up_coordinator(vllm_config: "VllmConfig") -> "DPCoordinator":
@@ -303,15 +295,13 @@ class ExternalElasticEPScaleUpHandshakeServer:
                             "data_parallel_size": b.new_data_parallel_size,
                             "_coord_store_port": b.coord_store_port,
                             "_data_parallel_master_rank": b.data_parallel_master_rank,
+                            "elastic_ep_max_dp_size": self.elastic_ep_max_dp_size,
                         }
                         init_message = msgspec.msgpack.encode(
-                            ExternalElasticEPScaleUpHandshakeMetadata(
-                                engine_metadata=EngineHandshakeMetadata(
-                                    addresses=self.addresses,
-                                    parallel_config=parallel_config,
-                                ),
+                            EngineHandshakeMetadata(
+                                addresses=self.addresses,
+                                parallel_config=parallel_config,
                                 num_redundant_experts=self.num_redundant_experts,
-                                elastic_ep_max_dp_size=self.elastic_ep_max_dp_size,
                             )
                         )
                         for identity in pending_hellos:
@@ -425,20 +415,16 @@ class ExternalElasticEPScaleCoordinator:
             timeout=300,
         )
         if client.stats_update_address != stats_address:
-            task = client.resources.stats_update_task
+            resources = client.resources
+            task = resources.stats_update_task
             if task is not None:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
-            client.resources.stats_update_task = None
-            client.resources.stats_update_socket = None
-            client.resources.scale_rcv_socket = None
-            # Recreate both ends: an inproc PAIR cannot replace only its peer.
-            client.scale_send_socket.close(linger=0)
-            client.scale_sock_addr = get_open_zmq_inproc_path()
-            client.scale_send_socket = client.resources.scale_send_socket = (
-                make_zmq_socket(client.ctx, client.scale_sock_addr, zmq.PAIR, bind=True)
-            )
+            resources.stats_update_task = None
+            if resources.stats_update_socket is not None:
+                resources.stats_update_socket.close(linger=0)
+                resources.stats_update_socket = None
             client.stats_update_address = stats_address
             client._ensure_stats_update_task()
         client.coordinator_input_address = input_address
@@ -1120,12 +1106,7 @@ class ExternalElasticEPScaleCoordinator:
                     self.client._coord_store = prepared.reconfig_store
                 if prepared.dp_rank == bootstrap.data_parallel_master_rank:
                     self.client._coord_store = self.reconfig_store_ref
-                    self.client._ensure_stats_update_task()
-                    await self.client.scale_send_socket.send(
-                        msgspec.msgpack.encode(
-                            ("SCALE_ELASTIC_EP", bootstrap.new_data_parallel_size)
-                        )
-                    )
+                    await self.client._notify_dp_scale(bootstrap.new_data_parallel_size)
                 await self.client.resume_scheduler_async()
             self._stop_handshake_server(
                 prepared.handshake_server, suppress_errors=False
