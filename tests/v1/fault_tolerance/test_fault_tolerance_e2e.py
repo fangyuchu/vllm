@@ -19,7 +19,7 @@ import requests
 
 from tests.utils import RemoteOpenAIServer, multi_gpu_test
 from vllm.utils.import_utils import has_nixl_ep
-from vllm.utils.network_utils import get_open_ports_list
+from vllm.utils.network_utils import get_open_port
 
 MODEL_NAME = os.getenv("MODEL_NAME", "Qwen/Qwen3-30B-A3B")
 
@@ -297,9 +297,6 @@ def _wait_for_engines(
         for i, server in list(pending.items()):
             with contextlib.suppress(Exception):
                 for engine_status in _get_ft_status(server)["engines"]:
-                    # Engine recovery may finish before its frontend migration.
-                    if match_values == {"healthy"} and engine_status.get("ft_state"):
-                        continue
                     if engine_status.get(match_key) in match_values:
                         results[i] = engine_status
                         del pending[i]
@@ -445,8 +442,7 @@ def test_scale_down_removes_dead_rank_and_recovers(quantization, monkeypatch):
 
     SIGKILLing rank 0's worker leaves its EngineCore DEAD while the other ranks
     detect the peer fault and go UNHEALTHY. The orchestrator then sends
-    ``scale_down`` with ``removed_dp_ranks=[0]`` to every survivor.
-
+    `scale_down` with `removed_dp_ranks=[0]` to every survivor.
 
     Also verifies that a DEAD engine rejects ``retry``: recovery is gated on
     UNHEALTHY, so trying ``retry`` on the victim records a rejection reason.
@@ -504,19 +500,13 @@ def test_scale_down_removes_dead_rank_and_recovers(quantization, monkeypatch):
 
         # 5. scale_down sent to every survivor: remove the dead rank.
         round_id = str(uuid.uuid4())
-        store_port, coord_store_port = get_open_ports_list(2)
+        params = {
+            "removed_dp_ranks": [victim_rank],
+            "dp_store_port": get_open_port(),
+            "dp_master_ip": "127.0.0.1",
+        }
         for server in survivors:
-            _apply_ft(
-                server,
-                "scale_down",
-                {
-                    "removed_dp_ranks": [victim_rank],
-                    "dp_store_port": store_port,
-                    "coord_store_port": coord_store_port,
-                    "dp_master_ip": "127.0.0.1",
-                },
-                request_id=round_id,
-            )
+            _apply_ft(server, "scale_down", params, request_id=round_id)
 
         # 6. Recovery completes: all survivors are healthy and serving.
         recovered = _wait_for_engines(
@@ -535,8 +525,12 @@ def test_scale_down_removes_dead_rank_and_recovers(quantization, monkeypatch):
             completion = _complete(server.get_client())
             assert completion.choices[0].text
 
+        # Redelivery to just one survivor must not start another collective.
+        _apply_ft(survivors[0], "scale_down", params, request_id=round_id)
+
         # 7. Post-recovery accuracy vs the pre-fault baseline.
         recovered_accuracy = _run_gsm8k_eval(survivors[0], "After scale down")
+        assert "ft_error" not in _get_ft_status(survivors[0])["engines"][0]
         assert recovered_accuracy >= initial_accuracy - ACCURACY_TOL, (
             f"Accuracy dropped after scale_down: {recovered_accuracy:.3f} < "
             f"{initial_accuracy:.3f} - {ACCURACY_TOL}"
@@ -567,8 +561,9 @@ def test_scale_down_removes_dead_rank_and_recovers(quantization, monkeypatch):
                 assert response.status_code == 200, response.text
 
         # 9. All four ranks, including the replacement, serve after scale-up.
-        restored_servers = [replacement, *survivors]
-        _assert_serving_and_healthy(restored_servers)
+        # A request to a single frontend must wake the other idle ranks.
+        for server in (replacement, *survivors):
+            _assert_serving_and_healthy([server])
         restored_accuracy = _run_gsm8k_eval(replacement, "After scale up")
         assert restored_accuracy >= initial_accuracy - ACCURACY_TOL, (
             f"Accuracy dropped after scale_up: {restored_accuracy:.3f} < "

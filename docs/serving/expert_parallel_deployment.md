@@ -359,6 +359,14 @@ report `unhealthy`. Include the original rank IDs in `removed_dp_ranks`. If the
 removed rank hosted the DP store, also provide a reachable surviving
 `dp_master_ip` and a free `dp_store_port`.
 
-Scale-down restores service with fewer ranks; it does not restart the removed
-engines or restore their capacity. The previous `/fault_tolerance/apply`
-endpoint is no longer registered.
+To restore capacity, start the deployment with `--enable-elastic-ep`,
+`--all2all-backend nixl_ep`, and an `--elastic-ep-max-dp-size` large enough for
+the target. After the survivors report `healthy`, send `POST /scale_elastic_ep`
+with the same `new_data_parallel_size` to each surviving frontend concurrently.
+While those requests are running, launch each missing rank with its original
+rank ID and `VLLM_ELASTIC_EP_SCALE_UP_LAUNCH=1`. Point the joining processes'
+`--data-parallel-address` and `--data-parallel-rpc-port` at the lowest surviving
+rank. Restore at least the full pre-fault DP size. Resume routing to the new
+ranks once the scale requests succeed and the new servers pass their health checks.
+
+The previous `/fault_tolerance/apply` endpoint is no longer registered.

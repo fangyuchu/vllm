@@ -142,6 +142,7 @@ class AsyncLLM(EngineClient):
         maybe_register_config_serialize_by_value()
 
         self.vllm_config = vllm_config
+        self._elastic_ep_lock = asyncio.Lock()
         self.model_config = vllm_config.model_config
         self.scheduler_config = vllm_config.scheduler_config
         self.observability_config = vllm_config.observability_config
@@ -1314,14 +1315,14 @@ class AsyncLLM(EngineClient):
         self, new_data_parallel_size: int, drain_timeout: int = 300
     ):
         """Scale the elastic EP data parallel size."""
-        async with self.engine_core.frontend_sentinel.lock:
+        async with self._elastic_ep_lock:
             await self._scale_elastic_ep(new_data_parallel_size, drain_timeout)
 
     async def _scale_elastic_ep(
         self, new_data_parallel_size: int, drain_timeout: int
     ) -> None:
         parallel_config = self.vllm_config.parallel_config
-        old_data_parallel_size = parallel_config.data_parallel_size
+        old_data_parallel_size = len(self.engine_core.live_dp_ranks)
         if old_data_parallel_size == new_data_parallel_size:
             logger.info(
                 "Data parallel size is already %s, skipping scale",
@@ -1386,7 +1387,8 @@ class AsyncLLM(EngineClient):
     async def handle_fault(
         self, fault_tolerance_request: FaultToleranceRequest
     ) -> FaultToleranceResult:
-        return await self.engine_core.handle_fault(fault_tolerance_request)
+        async with self._elastic_ep_lock:
+            return await self.engine_core.handle_fault(fault_tolerance_request)
 
     async def get_status(self):
         return await self.engine_core.get_status()
