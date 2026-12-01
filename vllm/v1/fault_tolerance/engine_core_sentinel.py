@@ -30,9 +30,10 @@ from vllm.v1.engine import (
     UtilityOutput,
 )
 from vllm.v1.fault_tolerance.utils import (
-    ALLOWED_FT_INSTRUCTIONS,
+    ENGINE_FT_INSTRUCTIONS,
     FaultToleranceRequest,
     FaultToleranceResult,
+    wait_for_recovery_round,
 )
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
@@ -44,11 +45,6 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 FT_UTILITY_METHOD = "handle_fault_tolerance"
-
-# How long an engine waits for the other alive engines to check in for the
-# same recovery round. This covers orchestrator dispatch skew (the
-# apply POSTs are fired concurrently),.
-_ROUND_CHECKIN_TIMEOUT_SEC = 10
 
 
 class EngineCoreSentinel:
@@ -105,7 +101,7 @@ class EngineCoreSentinel:
     def handle_command(self, client_idx: int, call_id: int, ft_args: dict):
         """Dispatch an FT command by instruction name."""
         ft_request = FaultToleranceRequest(**ft_args)
-        if ft_request.instruction not in ALLOWED_FT_INSTRUCTIONS:
+        if ft_request.instruction not in ENGINE_FT_INSTRUCTIONS:
             reason = (
                 f"[FT] Rejecting unknown instruction "
                 f"'{ft_request.instruction}' on engine {self.engine_index}"
@@ -381,19 +377,13 @@ class EngineCoreSentinel:
             return
 
         store = cast("DPEngineCoreProc", self.engine).dp_store
-        member_prefix = f"ft_round_member_{recovery_round}"
-        store.set(f"{member_prefix}_{params['dp_group_rank']}", b"1")
-        try:
-            store.wait(
-                [f"{member_prefix}_{r}" for r in range(len(alive))],
-                timedelta(seconds=_ROUND_CHECKIN_TIMEOUT_SEC),
-            )
-        except Exception as e:
-            raise RuntimeError(
-                f"[FT] Not all engines joined recovery round "
-                f"'{recovery_round}' within {_ROUND_CHECKIN_TIMEOUT_SEC}s; "
-                f"the same request_id must be sent to every engine."
-            ) from e
+        wait_for_recovery_round(
+            store,
+            "ft_round_member",
+            recovery_round,
+            params["dp_group_rank"],
+            range(len(alive)),
+        )
 
     def _rebuild_dp_store(
         self,

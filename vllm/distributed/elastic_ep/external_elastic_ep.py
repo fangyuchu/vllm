@@ -30,7 +30,7 @@ from vllm.v1.utils import get_engine_client_zmq_addr
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.engine.coordinator import DPCoordinator
-    from vllm.v1.engine.core_client import DPAsyncMPClient
+    from vllm.v1.engine.core_client import AsyncMPClient, DPAsyncMPClient
 
 logger = init_logger(__name__)
 POLL_BACKOFF_STEPS_S = (0.1, 0.2, 0.4, 0.8)
@@ -312,6 +312,13 @@ class _PreparedExternalElasticEPScale:
     handshake_server: ExternalElasticEPScaleUpHandshakeServer | None
 
 
+def get_control_store_address(client: "AsyncMPClient") -> tuple[str, int]:
+    if client.recovered_topology is not None:
+        return client.recovered_topology[1]
+    parallel = client.vllm_config.parallel_config
+    return parallel.data_parallel_master_ip, parallel._coord_store_port
+
+
 class ExternalElasticEPScaleCoordinator:
     def __init__(self, client: "DPAsyncMPClient") -> None:
         self.client = client
@@ -379,12 +386,6 @@ class ExternalElasticEPScaleCoordinator:
             )
         return num_redundant_experts
 
-    def _control_store_address(self) -> tuple[str, int]:
-        if self.client.recovered_topology is not None:
-            return self.client.recovered_topology[1]
-        parallel = self.client.vllm_config.parallel_config
-        return parallel.data_parallel_master_ip, parallel._coord_store_port
-
     def _get_existing_engine_zmq_address(self) -> EngineZmqAddresses:
         coordinator_input = self.client.coordinator_input_address
         coordinator_output = self.client.coordinator_output_address
@@ -424,7 +425,7 @@ class ExternalElasticEPScaleCoordinator:
         store = (
             prepared.reconfig_store
             if prepared is not None
-            else get_cached_tcp_store_client(*self._control_store_address())
+            else get_cached_tcp_store_client(*get_control_store_address(self.client))
         )
         current_epoch_key = self.key("current_epoch")
         if not store.check([current_epoch_key]):
@@ -551,7 +552,7 @@ class ExternalElasticEPScaleCoordinator:
 
         self.control_store_ref = getattr(self.client, "_coord_store", None)
         if 0 not in existing_dp_ranks:
-            ip, _ = self._control_store_address()
+            ip, _ = get_control_store_address(self.client)
             coord_store_port = 0
             self.reconfig_store_ref = None
         else:
@@ -784,7 +785,7 @@ class ExternalElasticEPScaleCoordinator:
             original_size,
             new_data_parallel_size,
         )
-        control_ip, control_port = self._control_store_address()
+        control_ip, control_port = get_control_store_address(self.client)
         if not control_port:
             raise RuntimeError(
                 "External Elastic EP requires a runtime coordination store port."

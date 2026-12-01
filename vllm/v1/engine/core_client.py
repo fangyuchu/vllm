@@ -25,6 +25,7 @@ from vllm.config import VllmConfig
 from vllm.config.kv_events import KVEventsConfig
 from vllm.distributed.elastic_ep.external_elastic_ep import (
     ExternalElasticEPScaleCoordinator,
+    get_control_store_address,
 )
 from vllm.envs import VLLM_ENGINE_READY_TIMEOUT_S
 from vllm.logger import init_logger
@@ -68,6 +69,7 @@ from vllm.v1.fault_tolerance.engine_core_sentinel import FT_UTILITY_METHOD
 from vllm.v1.fault_tolerance.utils import (
     FaultToleranceRequest,
     FaultToleranceResult,
+    wait_for_recovery_round,
 )
 from vllm.v1.pool.late_interaction import get_late_interaction_engine_index
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, bytestr
@@ -1187,7 +1189,6 @@ class AsyncMPClient(MPClient):
 
         # locally-cached engine status
         self.recovered_topology: tuple[list[int], tuple[str, int]] | None = None
-        self._last_completed_ft_request: FaultToleranceRequest | None = None
         self._engine_status: dict[int, dict] = {}
         if self.vllm_config.parallel_config.enable_fault_tolerance:
             self._engine_status = {
@@ -1476,38 +1477,34 @@ class AsyncMPClient(MPClient):
     async def handle_fault(
         self, ft_request: FaultToleranceRequest
     ) -> FaultToleranceResult:
-        if ft_request.request_id and ft_request == self._last_completed_ft_request:
-            return FaultToleranceResult(ft_request.request_id, True)
+        res = await self.call_utility_async(FT_UTILITY_METHOD, ft_request)
+        return msgspec.convert(res, FaultToleranceResult)
 
-        status = self.engine_status
-        # Reject a second recovery while one is in flight
-        if status.get("ft_state") == "recovering":
-            return FaultToleranceResult(
-                request_id=ft_request.request_id,
-                success=False,
-                reason="another recovery is in progress",
+    def prepare_ft_scale_up(self, request: FaultToleranceRequest) -> int:
+        from vllm.distributed.utils import get_cached_tcp_store_client
+
+        parallel = self.vllm_config.parallel_config
+        if not parallel.enable_elastic_ep:
+            raise ValueError("scale_up requires --enable-elastic-ep.")
+        if self.engine_status.get("status") != "healthy":
+            raise ValueError("scale_up requires a healthy surviving engine.")
+        target = request.params.get("new_data_parallel_size")
+        live_ranks = self.live_dp_ranks
+        if type(target) is not int or target <= len(live_ranks):
+            raise ValueError(
+                "new_data_parallel_size must be an integer greater than the "
+                f"number of live DP ranks ({len(live_ranks)})."
             )
-
-        status["ft_state"] = "recovering"
-        status["last_ft_request_id"] = ft_request.request_id
-        status.pop("ft_error", None)
-
-        try:
-            res = await self.call_utility_async(FT_UTILITY_METHOD, ft_request)
-            result = msgspec.convert(res, FaultToleranceResult)
-        except Exception as e:
-            result = FaultToleranceResult(ft_request.request_id, False, str(e))
-
-        if result.success:
-            self._last_completed_ft_request = ft_request
-        else:
-            # Status pushes replace the cached entry; re-read before recording.
-            status = self._engine_status[self.engine_ranks_managed[0]]
-            status["ft_state"] = "failed"
-            status["last_ft_request_id"] = result.request_id
-            status["ft_error"] = result.reason
-
-        return result
+        if len(live_ranks) > 1:
+            store = get_cached_tcp_store_client(*get_control_store_address(self))
+            wait_for_recovery_round(
+                store,
+                f"ft_scale_up_{target}",
+                request.request_id,
+                parallel.data_parallel_rank,
+                live_ranks,
+            )
+        return target
 
     @property
     def live_dp_ranks(self) -> list[int]:

@@ -350,8 +350,10 @@ The orchestrator selects the recovery mode when it sends the recovery request.
 Send recovery instructions to `POST /v1/fault_tolerance/apply`, then poll
 `GET /v1/fault_tolerance/status` on each participating engine. Use a new,
 nonempty `request_id` for each recovery round and send the same ID to every
-engine in that round. An HTTP 202 response means the instruction was accepted;
-wait until all participating engines report `healthy` before resuming traffic.
+engine in that round. HTTP 202 acknowledges receipt. On each participant,
+look for that `last_ft_request_id` and `ft_state: completed`. A failed
+instruction reports `ft_state: failed` and a reason in `ft_error`. Use a fresh
+ID for a new attempt after a failed round.
 
 Use `retry` when all workers are still alive. To remove a failed DP rank, stop
 routing traffic to it and send `scale_down` to every surviving engine once they
@@ -361,12 +363,19 @@ removed rank hosted the DP store, also provide a reachable surviving
 
 To restore capacity, start the deployment with `--enable-elastic-ep`,
 `--all2all-backend nixl_ep`, and an `--elastic-ep-max-dp-size` large enough for
-the target. After the survivors report `healthy`, send `POST /scale_elastic_ep`
-with the same `new_data_parallel_size` to each surviving frontend concurrently.
-While those requests are running, launch each missing rank with its original
+the target. After the survivors report `healthy`, send the same `scale_up`
+instruction to `POST /v1/fault_tolerance/apply` on each surviving frontend.
+For example, to restore a four-rank deployment, use this payload on every survivor.
+
+```json
+{"instruction": "scale_up", "params": {"new_data_parallel_size": 4}, "request_id": "restore-4-001"}
+```
+
+Once the commands are accepted, launch each missing rank with its original
 rank ID and `VLLM_ELASTIC_EP_SCALE_UP_LAUNCH=1`. Point the joining processes'
 `--data-parallel-address` and `--data-parallel-rpc-port` at the lowest surviving
 rank. Restore at least the full pre-fault DP size. Resume routing to the new
-ranks once the scale requests succeed and the new servers pass their health checks.
+ranks once every survivor reports `completed` for this request and the new
+servers pass their health checks.
 
 The previous `/fault_tolerance/apply` endpoint is no longer registered.

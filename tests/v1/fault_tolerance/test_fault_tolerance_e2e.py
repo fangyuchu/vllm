@@ -283,6 +283,7 @@ def _wait_for_engines(
     match_key: str,
     match_values: set[str],
     deadline_s: int = FAULT_DETECTION_DEADLINE_S,
+    request_id: str | None = None,
 ) -> list[dict[str, Any] | None]:
     """Poll ``/v1/fault_tolerance/status`` until each server's engine status matches.
 
@@ -297,6 +298,11 @@ def _wait_for_engines(
         for i, server in list(pending.items()):
             with contextlib.suppress(Exception):
                 for engine_status in _get_ft_status(server)["engines"]:
+                    if (
+                        request_id is not None
+                        and engine_status.get("last_ft_request_id") != request_id
+                    ):
+                        continue
                     if engine_status.get(match_key) in match_values:
                         results[i] = engine_status
                         del pending[i]
@@ -398,6 +404,12 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path):
         # 1. All engines healthy and serving.
         _assert_serving_and_healthy(list(servers_by_rank.values()))
 
+        # FT retry is available even when Elastic EP scale-up is disabled.
+        server = servers_by_rank[0]
+        _apply_ft(server, "scale_up", {"new_data_parallel_size": dp_size + 1})
+        error = _wait_for_ft_failure(server, FAULT_DETECTION_DEADLINE_S)
+        assert error and "--enable-elastic-ep" in error, error
+
         # 2. Baseline accuracy (the injection is still disarmed).
         initial_accuracy = _run_gsm8k_eval(servers_by_rank[0], "Initial")
 
@@ -435,7 +447,7 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path):
 @multi_gpu_test(num_gpus=4)
 @pytest.mark.parametrize("quantization", [None, "fp8_per_block"])
 def test_scale_down_removes_dead_rank_and_recovers(quantization, monkeypatch):
-    """Recover from 4 to 3 ranks, then restore rank 0 through Elastic EP scale-up.
+    """Restore rank 0 with the FT scale_down and scale_up instructions.
 
     Survivors keep serving with a smaller DP group, including processed FP8
     weights whose checkpoint layout differs from their runtime layout.
@@ -450,11 +462,6 @@ def test_scale_down_removes_dead_rank_and_recovers(quantization, monkeypatch):
     Accuracy after scale-down and scale-up must stay within ACCURACY_TOL of
     the pre-fault baseline.
     """
-    from tests.v1.distributed.test_external_lb_dp import (
-        _send_scale_command,
-        _wait_for_scale_requests_to_start,
-    )
-
     monkeypatch.setenv("VLLM_HOST_IP", "127.0.0.1")
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     dp_size = 4
@@ -545,20 +552,45 @@ def test_scale_down_removes_dead_rank_and_recovers(quantization, monkeypatch):
 
         # 8. Stop the old rank 0 without waiting for the other GPUs to be freed.
         victim._terminate_process_tree()
-        with ThreadPoolExecutor(max_workers=len(survivors)) as executor:
-            scale_requests = [
-                executor.submit(_send_scale_command, server, dp_size)
-                for server in survivors
-            ]
-            _wait_for_scale_requests_to_start(scale_requests)
-            replacement, _ = server_manager.start_rank(
-                rank=victim_rank,
-                dp_size=dp_size,
-                elastic_ep_scale_up_launch=True,
+        target = {"new_data_parallel_size": dp_size}
+        # Survivors must agree on the round before the replacement can join.
+        for server in survivors:
+            _apply_ft(server, "scale_up", target)
+        for server in survivors:
+            error = _wait_for_ft_failure(server, FAULT_DETECTION_DEADLINE_S)
+            assert error and "same request_id" in error, error
+
+        scale_id = str(uuid.uuid4())
+        for server in survivors:
+            ack = _apply_ft(server, "scale_up", target, request_id=scale_id)
+            assert ack["request_id"] == scale_id
+        preparing = _wait_for_engines(
+            survivors, "ft_state", {"recovering"}, request_id=scale_id
+        )
+        assert all(preparing), preparing
+        replacement, _ = server_manager.start_rank(
+            rank=victim_rank, dp_size=dp_size, elastic_ep_scale_up_launch=True
+        )
+        finished = _wait_for_engines(
+            survivors,
+            "ft_state",
+            {"completed", "failed"},
+            deadline_s=600,
+            request_id=scale_id,
+        )
+        assert all(s and s["ft_state"] == "completed" for s in finished), finished
+
+        # A new scale_up cannot shrink the restored group. The original command
+        # can still be redelivered to just one survivor.
+        _apply_ft(survivors[0], "scale_up", {"new_data_parallel_size": dp_size - 1})
+        error = _wait_for_ft_failure(survivors[0], FAULT_DETECTION_DEADLINE_S)
+        assert error and "greater than" in error, error
+        _apply_ft(survivors[0], "scale_up", target, request_id=scale_id)
+        assert all(
+            _wait_for_engines(
+                [survivors[0]], "ft_state", {"completed"}, request_id=scale_id
             )
-            for request in scale_requests:
-                response = request.result(timeout=600)
-                assert response.status_code == 200, response.text
+        )
 
         # 9. All four ranks, including the replacement, serve after scale-up.
         # A request to a single frontend must wake the other idle ranks.
