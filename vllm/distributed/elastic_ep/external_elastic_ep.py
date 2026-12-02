@@ -844,14 +844,9 @@ class ExternalElasticEPScaleCoordinator:
             if bootstrap.coordinator_addresses is not None:
                 client = self.client
                 new_input, new_output, stats = bootstrap.coordinator_addresses
-                socket = client.resources.stats_update_socket
-                if socket is not None and client.stats_update_address != stats:
-                    assert client.stats_update_address is not None
-                    socket.disconnect(client.stats_update_address)
-                    socket.connect(stats)
+                await client._reconnect_stats_update_socket(stats)
                 client.coordinator_input_address = new_input
                 client.coordinator_output_address = new_output
-                client.stats_update_address = stats
 
             await self._wait_for_ready_ranks(
                 control_store,
@@ -930,12 +925,7 @@ class ExternalElasticEPScaleCoordinator:
                 self._update_parallel_config(bootstrap, prepared.num_redundant_experts)
                 if prepared.dp_rank == 0:
                     self.client._coord_store = self.reconfig_store_ref
-                    self.client._ensure_stats_update_task()
-                    await self.client.scale_send_socket.send(
-                        msgspec.msgpack.encode(
-                            ("SCALE_ELASTIC_EP", bootstrap.new_data_parallel_size)
-                        )
-                    )
+                    await self.client._notify_dp_scale(bootstrap.new_data_parallel_size)
                 await self.client.resume_scheduler_async()
             self._stop_handshake_server(
                 prepared.handshake_server, suppress_errors=False
