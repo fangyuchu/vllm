@@ -1442,7 +1442,8 @@ class AsyncLLM(EngineClient):
             )
             return
 
-        # Recreate stat loggers before new engines start sending stats.
+        # recreate stat loggers before the new engines start: they send
+        # scheduler stats as soon as they come up.
         if new_data_parallel_size > old_data_parallel_size and self.log_stats:
             # TODO(rob): fix this after talking with Ray team.
             # This resets all the prometheus metrics since we
@@ -1500,31 +1501,42 @@ class AsyncLLM(EngineClient):
         self, fault_tolerance_request: FaultToleranceRequest
     ) -> FaultToleranceResult:
         request = fault_tolerance_request
-        async with self._elastic_ep_lock:
-            self._ft_status = {
-                "last_ft_request_id": request.request_id,
-                "ft_state": "recovering",
-            }
-            result = FaultToleranceResult(request.request_id, True)
-            try:
-                if request != self._last_completed_ft_request:
-                    if request.instruction == "scale_up":
-                        target = await asyncio.to_thread(
-                            self.engine_core.prepare_ft_scale_up, request
-                        )
-                        await self._scale_elastic_ep(target)
-                    else:
-                        result = await self.engine_core.handle_fault(request)
-            except Exception as exc:
-                result = FaultToleranceResult(
-                    request.request_id, False, str(exc) or type(exc).__name__
-                )
-            if result.success:
-                self._last_completed_ft_request = request
-                self._ft_status["ft_state"] = "completed"
-            else:
-                self._ft_status.update(ft_state="failed", ft_error=result.reason)
-            return result
+        if self._ft_status.get("ft_state") == "recovering":
+            return FaultToleranceResult(
+                request.request_id, False, "another recovery is in progress"
+            )
+        self._ft_status = {
+            "last_ft_request_id": request.request_id,
+            "ft_state": "recovering",
+        }
+        try:
+            async with self._elastic_ep_lock:
+                if request == self._last_completed_ft_request:
+                    # Redelivery may reach just one survivor. Never repeat a collective.
+                    result = FaultToleranceResult(request.request_id, True)
+                elif request.instruction == "scale_up":
+                    target = await asyncio.to_thread(
+                        self.engine_core.prepare_ft_scale_up, request
+                    )
+                    await self._scale_elastic_ep(target)
+                    result = FaultToleranceResult(request.request_id, True)
+                else:
+                    result = await self.engine_core.handle_fault(request)
+        except asyncio.CancelledError:
+            self._ft_status.update(
+                ft_state="failed", ft_error="recovery task cancelled"
+            )
+            raise
+        except Exception as exc:
+            result = FaultToleranceResult(
+                request.request_id, False, str(exc) or type(exc).__name__
+            )
+        if result.success:
+            self._last_completed_ft_request = request
+            self._ft_status["ft_state"] = "completed"
+        else:
+            self._ft_status.update(ft_state="failed", ft_error=result.reason)
+        return result
 
     async def get_status(self):
         status = await self.engine_core.get_status()

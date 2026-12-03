@@ -261,12 +261,22 @@ class ElasticEPScalingState:
         if state == ScaleDownRemovingEngineState.PREPARE:
             assert self.old_dp_group.rank() > 0
             self._commit_scale_down(removing=True)
-            if self.vllm_config.parallel_config.data_parallel_external_lb:
-                self._record_external_completion()
-            else:
-                self.engine_core._eep_send_engine_core_notification(
-                    EEPNotificationType.SHUTDOWN_COMPLETE
+            external_lb = self.vllm_config.parallel_config.data_parallel_external_lb
+            if external_lb:
+                # Preserve completion delivery: client cleanup on exit must not
+                # cancel the receiver before it records the notification.
+                parallel_config = self.new_parallel_config
+                store = get_cached_tcp_store_client(
+                    parallel_config.data_parallel_master_ip,
+                    parallel_config._coord_store_port,
                 )
+                key = ExternalElasticEPScaleCoordinator.key
+                epoch = store.get(key("current_epoch")).decode()
+            self.engine_core._eep_send_engine_core_notification(
+                EEPNotificationType.SHUTDOWN_COMPLETE
+            )
+            if external_lb:
+                store.wait([key(epoch, "shutdown_complete", self.engine_core.dp_rank)])
             self.state = ScaleDownRemovingEngineState.COMPLETE
             return True
 
@@ -398,26 +408,12 @@ class ElasticEPScalingState:
         if new_dp_group.rank() == 0:
             logger.info("[Elastic EP] Switched to new setup")
 
-    def _record_external_completion(self) -> None:
-        request = self.reconfig_request
-        assert request is not None and request.operation_id
-        store = get_cached_tcp_store_client(
-            request.new_data_parallel_master_ip, request.coord_store_port
-        )
-        key = ExternalElasticEPScaleCoordinator.key(
-            request.operation_id,
-            "finished",
-            self.vllm_config.parallel_config.data_parallel_rank,
-        )
-        store.set(key, b"1")
-        # Retiring engines may exit as soon as this method returns.
-        store.wait([key])
-
-    def _send_reconfigure_finished(self) -> None:
+    def _send_reconfigure_finished(self):
         assert self.new_dp_group is not None
-        if self.vllm_config.parallel_config.data_parallel_external_lb:
-            self._record_external_completion()
-        elif self.new_dp_group.rank() == 0:
+        if (
+            self.new_dp_group.rank() == 0
+            or self.vllm_config.parallel_config.data_parallel_external_lb
+        ):
             self.engine_core._eep_send_engine_core_notification(
                 EEPNotificationType.RECONFIGURE_FINISHED
             )

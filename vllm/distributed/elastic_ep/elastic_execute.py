@@ -6,7 +6,6 @@ from collections.abc import Generator, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
-from itertools import repeat
 from typing import TYPE_CHECKING
 
 import msgspec
@@ -78,18 +77,6 @@ def can_reuse_fused_moe_kernel(parallel_config: ParallelConfig) -> bool:
     disconnected, masked, or unmasked.
     """
     return parallel_config.all2all_backend in ("nixl_ep", "mooncake_ep")
-
-
-def _weight_senders(existing: list[int], target_size: int) -> dict[int, int]:
-    """Assign contiguous groups of joining ranks to surviving weight sources."""
-    joining = sorted(set(range(target_size)).difference(existing))
-    count, extra = divmod(len(joining), len(existing))
-    senders = (
-        rank
-        for i, source in enumerate(existing)
-        for rank in repeat(source, count + (i < extra))
-    )
-    return dict(zip(joining, senders, strict=True))
 
 
 def batch_transfer_weights(
@@ -299,8 +286,7 @@ class ElasticEPScalingExecutor:
         self._wait_for_group_cleanup()
         self.reconfig_request = reconfig_request
         new_dp_size = reconfig_request.new_data_parallel_size
-        active_dp_group = get_dp_group()
-        old_dp_size = active_dp_group.world_size - len(active_dp_group.dead_dp_ranks)
+        old_dp_size = get_dp_group().cpu_group.size()
         parallel_config = self.worker.vllm_config.parallel_config
         world_size = parallel_config.world_size
         new_world_size_across_dp = world_size * new_dp_size
@@ -338,21 +324,49 @@ class ElasticEPScalingExecutor:
             model_runner.model_config, eplb_group
         )
 
+    def _scale_up_members(
+        self, dp_group: StatelessGroupCoordinator, existing: list[int] | None = None
+    ) -> tuple[list[int], list[int]]:
+        """Share the surviving DP ranks with joiners, including a returning rank 0."""
+        store = dp_group.tcp_store_group.store
+        if existing is None:
+            existing = msgspec.msgpack.decode(
+                store.get(_EXISTING_DP_RANKS_KEY), type=list[int]
+            )
+        elif dp_group.rank_in_group == existing[0]:
+            store.set(_EXISTING_DP_RANKS_KEY, msgspec.msgpack.encode(existing))
+        self._mapping_source_rank = existing[0]
+        return existing, sorted(set(range(dp_group.world_size)).difference(existing))
+
     def transfer_weights(self, old_dp_size: int, new_dp_size: int) -> None:
         standby_dp_group = get_standby_dp_group()
         assert standby_dp_group is not None
         assert self.reconfig_request is not None
-        existing = self.reconfig_request.existing_dp_ranks
-        if existing is None:
-            existing = list(range(old_dp_size))
-        self._mapping_source_rank = existing[0]
-        dp_rank = standby_dp_group.rank_in_group
-        if dp_rank == self._mapping_source_rank:
-            standby_dp_group.tcp_store_group.store.set(
-                _EXISTING_DP_RANKS_KEY, msgspec.msgpack.encode(existing)
+        existing, joining = self._scale_up_members(
+            standby_dp_group,
+            self.reconfig_request.existing_dp_ranks or list(range(old_dp_size)),
+        )
+        dp_rank = existing.index(standby_dp_group.rank_in_group)
+
+        num_new_workers = new_dp_size - old_dp_size
+
+        # Sender-receiver pairing: the first new_workers % old_dp_size
+        # senders get (k+1) contiguous receivers, the rest get k
+        # receivers.
+        num_dst_per_sender = num_new_workers // old_dp_size
+        remainder = num_new_workers % old_dp_size
+
+        if dp_rank < remainder:
+            recv_begin = dp_rank * (num_dst_per_sender + 1)
+            recv_end = recv_begin + num_dst_per_sender + 1
+        else:
+            recv_begin = (
+                remainder * (num_dst_per_sender + 1)
+                + (dp_rank - remainder) * num_dst_per_sender
             )
-        senders = _weight_senders(existing, new_dp_size)
-        ranks_to_send = [rank for rank, source in senders.items() if source == dp_rank]
+            recv_end = recv_begin + num_dst_per_sender
+
+        ranks_to_send = joining[recv_begin:recv_end]
 
         model = self.worker.model_runner.get_model()
         for new_worker_rank in ranks_to_send:
@@ -670,14 +684,24 @@ class ElasticEPScalingExecutor:
     def prepare_new_worker(self) -> None:
         dp_group = get_dp_group()
         assert isinstance(dp_group, StatelessGroupCoordinator)
-        existing = msgspec.msgpack.decode(
-            dp_group.tcp_store_group.store.get(_EXISTING_DP_RANKS_KEY),
-            type=list[int],
-        )
-        self._mapping_source_rank = existing[0]
-        sender_rank = _weight_senders(existing, dp_group.world_size)[
-            dp_group.rank_in_group
-        ]
+        new_dp_size = dp_group.world_size
+        existing, joining = self._scale_up_members(dp_group)
+        old_dp_size = len(existing)
+
+        # Calculate which existing worker will send to this new worker
+        num_new_workers = new_dp_size - old_dp_size
+        new_worker_idx = joining.index(dp_group.rank_in_group)
+        num_dst_per_sender = num_new_workers // old_dp_size
+        remainder = num_new_workers % old_dp_size
+
+        if new_worker_idx < remainder * (num_dst_per_sender + 1):
+            sender_rank = new_worker_idx // (num_dst_per_sender + 1)
+        else:
+            sender_rank = (
+                remainder
+                + (new_worker_idx - remainder * (num_dst_per_sender + 1))
+                // num_dst_per_sender
+            )
 
         model = self.worker.model_runner.get_model()
         expert_weights = [
@@ -688,7 +712,7 @@ class ElasticEPScalingExecutor:
         batch_transfer_weights(
             model=model,
             is_sender=False,
-            peer_rank=sender_rank,
+            peer_rank=existing[sender_rank],
             dp_group=dp_group,
             expert_weights=expert_weights,
         )

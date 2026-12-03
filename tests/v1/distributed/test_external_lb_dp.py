@@ -20,6 +20,7 @@ from vllm.distributed.elastic_ep.external_elastic_ep import (
     ExternalElasticEPScaleCoordinator,
 )
 from vllm.platforms import current_platform
+from vllm.v1.fault_tolerance.utils import RecoveredTopology
 
 if TYPE_CHECKING:
     from vllm.v1.engine.core_client import DPAsyncMPClient
@@ -50,7 +51,7 @@ class DictStore:
 @pytest.mark.parametrize("existing_ranks", [[0, 1], [1, 2]])
 def test_external_elastic_ep_visible_epoch(monkeypatch, existing_ranks):
     client = SimpleNamespace(
-        recovered_topology=(existing_ranks, ("127.0.0.1", 12345)),
+        recovered_topology=RecoveredTopology(existing_ranks, ("127.0.0.1", 12345)),
         vllm_config=SimpleNamespace(
             parallel_config=SimpleNamespace(
                 data_parallel_master_ip="127.0.0.1",
@@ -388,7 +389,7 @@ def test_external_lb_elastic_ep_scale_up(default_server_args) -> None:
         "3",
         "--enable-eplb",
         "--eplb-config",
-        '{"communicator":"pynccl","num_redundant_experts":0,"use_async":false}',
+        '{"communicator":"pynccl","use_async":false}',
     ]
     server_manager = ExternalLBServerManager(
         ELASTIC_EP_MODEL_NAME,

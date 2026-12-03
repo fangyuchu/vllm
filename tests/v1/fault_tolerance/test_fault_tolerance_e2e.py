@@ -620,6 +620,10 @@ def test_scale_down_removes_dead_rank_and_recovers(quantization, monkeypatch):
             survivors, "ft_state", {"recovering"}, request_id=scale_id
         )
         assert all(preparing), preparing
+        # Neither a redelivery nor a competing retry may queue another recovery
+        # and overwrite this round's completed status after the replacement joins.
+        _apply_ft(survivors[0], "scale_up", target, request_id=scale_id)
+        _apply_ft(survivors[0], "retry")
         replacement, _ = server_manager.start_rank(
             rank=victim_rank, dp_size=dp_size, elastic_ep_scale_up_launch=True
         )

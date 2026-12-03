@@ -381,7 +381,7 @@ class NixlEplbCommunicator(EplbCommunicator):
         self._layer_idx: int | None = None
         self._peer_lock = threading.Lock()
         self._pending_peer_retirements: set[int] = set()
-        self._retiring = False
+        self._retired = False
         self.set_stream(None)
 
         nixl_agent_config = nixl_utils.nixl_agent_config
@@ -464,7 +464,7 @@ class NixlEplbCommunicator(EplbCommunicator):
                     self._stream.synchronize()
         # Mark the layer active before reading peer metadata in add_recv().
         with self._peer_lock:
-            if self._retiring:
+            if self._retired:
                 raise RuntimeError("EPLB communicator retired after FT scale-down")
             self._layer_idx = layer_idx
         n = self._num_local_experts
@@ -548,7 +548,7 @@ class NixlEplbCommunicator(EplbCommunicator):
         """Freeze the FT communicator and release dead peers once transfers finish."""
         with self._peer_lock:
             # FT suppresses EPLB until scale-up installs a new communicator.
-            self._retiring = True
+            self._retired = True
             self._pending_peer_retirements.update(
                 dead_ep_ranks.intersection(self._remote_agents)
             )
