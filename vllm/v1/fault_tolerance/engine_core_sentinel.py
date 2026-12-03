@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, cast
 import msgspec
 import torch
 import torch.distributed as dist
+import zmq
 from torch.distributed import PrefixStore, TCPStore
 from torch.distributed.distributed_c10d import Backend, _get_default_timeout
 
@@ -31,9 +32,10 @@ from vllm.v1.engine import (
     UtilityOutput,
 )
 from vllm.v1.fault_tolerance.utils import (
-    ENGINE_FT_INSTRUCTIONS,
+    SENTINEL_FT_INSTRUCTIONS,
     FaultToleranceRequest,
     FaultToleranceResult,
+    RecoveredTopology,
     wait_for_recovery_round,
 )
 from vllm.v1.outputs import ModelRunnerOutput
@@ -46,6 +48,17 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 FT_UTILITY_METHOD = "handle_fault_tolerance"
+
+
+class ReconnectCoordinatorSocket(msgspec.Struct):
+    old_address: str
+    new_address: str
+
+    def apply(self, socket: zmq.Socket | None) -> None:
+        assert socket is not None
+        socket.disconnect(self.old_address)
+        socket.setsockopt(zmq.IPV6, 1)
+        socket.connect(self.new_address)
 
 
 class EngineCoreSentinel:
@@ -92,6 +105,35 @@ class EngineCoreSentinel:
             ),
         )
 
+    def reconnect_coordinator(
+        self, input_socket: zmq.Socket | None, addresses: tuple[str, str, str] | None
+    ) -> None:
+        """Reconnect each coordinator socket on the I/O thread that owns it."""
+        if addresses is None:
+            return
+        current = self.engine.addresses
+        assert current.coordinator_input and current.coordinator_output
+        new_input, new_output, stats = addresses
+        ReconnectCoordinatorSocket(current.coordinator_input, new_input).apply(
+            input_socket
+        )
+        self.engine.output_queue.put_nowait(
+            ReconnectCoordinatorSocket(current.coordinator_output, new_output)
+        )
+        current.coordinator_input = new_input
+        current.coordinator_output = new_output
+        self.engine.frontend_stats_publish_address = stats
+
+    def publish_coordinator_wave(self) -> None:
+        """Seed the replacement coordinator with the busy loop's current wave."""
+        engine = cast("DPEngineCoreProc", self.engine)
+        wave = (
+            EngineCoreOutputs(start_wave=engine.current_wave)
+            if engine.engines_running
+            else EngineCoreOutputs(wave_complete=engine.current_wave - 1)
+        )
+        engine.output_queue.put_nowait((-1, wave))
+
     def reset_after_scale_reconfiguration(self):
         """Start a new FT baseline after committing the replacement topology."""
         self._initial_dp_size = self.parallel_config.data_parallel_size
@@ -102,7 +144,7 @@ class EngineCoreSentinel:
     def handle_command(self, client_idx: int, call_id: int, ft_args: dict):
         """Dispatch an FT command by instruction name."""
         ft_request = FaultToleranceRequest(**ft_args)
-        if ft_request.instruction not in ENGINE_FT_INSTRUCTIONS:
+        if ft_request.instruction not in SENTINEL_FT_INSTRUCTIONS:
             reason = (
                 f"[FT] Rejecting unknown instruction "
                 f"'{ft_request.instruction}' on engine {self.engine_index}"
@@ -292,9 +334,14 @@ class EngineCoreSentinel:
             and self._dead_dp_ranks
         ):
             # The frontend can use this round's live store if rank zero was lost.
-            payload["recovered_topology"] = (
-                sorted(set(range(self._initial_dp_size)) - self._dead_dp_ranks),
-                (self.parallel_config.data_parallel_master_ip, recovery_store_port),
+            payload["recovered_topology"] = RecoveredTopology(
+                live_dp_ranks=sorted(
+                    set(range(self._initial_dp_size)) - self._dead_dp_ranks
+                ),
+                recovery_store_address=(
+                    self.parallel_config.data_parallel_master_ip,
+                    recovery_store_port,
+                ),
             )
         outputs = EngineCoreOutputs(
             utility_output=UtilityOutput(

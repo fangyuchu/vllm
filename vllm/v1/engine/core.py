@@ -109,6 +109,7 @@ from vllm.v1.executor import Executor
 from vllm.v1.fault_tolerance.engine_core_sentinel import (
     FT_UTILITY_METHOD,
     EngineCoreSentinel,
+    ReconnectCoordinatorSocket,
     fault_tolerant_wrapper,
 )
 from vllm.v1.kv_cache_interface import (
@@ -1389,7 +1390,9 @@ class EngineCoreProc(EngineCore):
         engine_index: int = 0,
     ):
         self.input_queue = queue.Queue[tuple[EngineCoreRequestType, Any]]()
-        self.output_queue = queue.Queue[tuple[int, EngineCoreOutputs] | bytes | str]()
+        self.output_queue = queue.Queue[
+            tuple[int, EngineCoreOutputs] | bytes | ReconnectCoordinatorSocket
+        ]()
         # Inputs taken from input_queue while waiting for a step's output that
         # must not be handled until the step completes (see _wait_for_output).
         self._deferred_inputs = deque[tuple[EngineCoreRequestType, Any]]()
@@ -1609,6 +1612,9 @@ class EngineCoreProc(EngineCore):
                     vllm_config.parallel_config
                 )
             if vllm_config.parallel_config.enable_elastic_ep:
+                ready_msg["data_parallel_master_ip"] = (
+                    vllm_config.parallel_config.data_parallel_master_ip
+                )
                 ready_msg["coord_store_port"] = (
                     vllm_config.parallel_config._coord_store_port
                 )
@@ -1647,15 +1653,34 @@ class EngineCoreProc(EngineCore):
                 f"process within {HANDSHAKE_TIMEOUT_MINS} "
                 f"minutes"
             )
-        init_message = msgspec.msgpack.decode(
-            handshake_socket.recv(), type=EngineHandshakeMetadata
-        )
+        init_bytes = handshake_socket.recv()
+        num_redundant_experts: int | None = None
+        if (
+            envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH
+            and parallel_config is not None
+            and parallel_config.data_parallel_external_lb
+        ):
+            from vllm.distributed.elastic_ep.external_elastic_ep import (
+                ExternalElasticEPScaleUpHandshakeMetadata,
+            )
+
+            scale_up_message = msgspec.msgpack.decode(
+                init_bytes, type=ExternalElasticEPScaleUpHandshakeMetadata
+            )
+            init_message = scale_up_message.engine_metadata
+            num_redundant_experts = scale_up_message.num_redundant_experts
+            parallel_config.elastic_ep_max_dp_size = (
+                scale_up_message.elastic_ep_max_dp_size
+            )
+        else:
+            init_message = msgspec.msgpack.decode(
+                init_bytes, type=EngineHandshakeMetadata
+            )
         logger.debug("Received init message: %s", init_message)
 
         if parallel_config is not None:
             for key, value in init_message.parallel_config.items():
                 setattr(parallel_config, key, value)
-            num_redundant_experts = init_message.num_redundant_experts
             if num_redundant_experts is not None:
                 parallel_config.eplb_config.num_redundant_experts = (
                     num_redundant_experts
@@ -2318,19 +2343,13 @@ class EngineCoreProc(EngineCore):
                     elif request_type == EngineCoreRequestType.UTILITY:
                         request = generic_decoder.decode(data_frames)
                         client_idx, call_id, method, args = request
-                        if method == "reinitialize_distributed" and (
-                            addresses := args[0].get("coordinator_addresses")
+                        if (
+                            self.enable_fault_tolerance
+                            and method == "reinitialize_distributed"
                         ):
-                            # Each socket stays on its owning IO thread.
-                            assert coord_socket is not None and coord_input_address
-                            new_input, new_output, stats = addresses
-                            coord_socket.disconnect(coord_input_address)
-                            coord_socket.connect(new_input)
-                            coord_input_address = new_input
-                            self.output_queue.put_nowait(new_output)
-                            self.addresses.coordinator_input = new_input
-                            self.addresses.coordinator_output = new_output
-                            self.frontend_stats_publish_address = stats
+                            self.ft_sentinel.reconnect_coordinator(
+                                coord_socket, args[0].get("coordinator_addresses")
+                            )
                         if method == FT_UTILITY_METHOD:
                             self.ft_sentinel.handle_command(
                                 client_idx, call_id, args[0]
@@ -2385,11 +2404,8 @@ class EngineCoreProc(EngineCore):
 
             while True:
                 output = self.output_queue.get()
-                if isinstance(output, str):
-                    assert coord_socket is not None and coord_output_path
-                    coord_socket.disconnect(coord_output_path)
-                    coord_socket.connect(output)
-                    coord_output_path = output
+                if isinstance(output, ReconnectCoordinatorSocket):
+                    output.apply(coord_socket)
                     continue
                 if output == EngineCoreProc.ENGINE_CORE_DEAD:
                     for socket in sockets:
@@ -2991,13 +3007,7 @@ class DPEngineCoreProc(EngineCoreProc):
             raise RuntimeError("Elastic EP reconfiguration is already active")
 
         if reconfig_request.coordinator_addresses is not None:
-            # Seed the replacement coordinator before engines resume idle waiting.
-            wave = (
-                EngineCoreOutputs(start_wave=self.current_wave)
-                if self.engines_running
-                else EngineCoreOutputs(wave_complete=self.current_wave - 1)
-            )
-            self.output_queue.put_nowait((-1, wave))
+            self.ft_sentinel.publish_coordinator_wave()
 
         state = ElasticEPScalingState(
             model_executor=self.model_executor,

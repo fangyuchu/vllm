@@ -9,9 +9,16 @@ import msgspec
 if TYPE_CHECKING:
     from torch.distributed import Store
 
-ENGINE_FT_INSTRUCTIONS = frozenset({"retry", "scale_down"})
-ALLOWED_FT_INSTRUCTIONS = ENGINE_FT_INSTRUCTIONS | {"scale_up"}
+# The frontend dispatches scale_up through Elastic EP. Only the sentinel's
+# instructions may be dispatched by name on the engine.
+SENTINEL_FT_INSTRUCTIONS = frozenset({"retry", "scale_down"})
+ALLOWED_FT_INSTRUCTIONS = SENTINEL_FT_INSTRUCTIONS | {"scale_up"}
 _ROUND_CHECKIN_TIMEOUT_SEC = 10
+
+
+class RecoveredTopology(msgspec.Struct):
+    live_dp_ranks: list[int]
+    recovery_store_address: tuple[str, int]
 
 
 class FaultToleranceResult(msgspec.Struct):
