@@ -34,6 +34,7 @@ from vllm.v1.fault_tolerance.utils import (
     ALLOWED_FT_INSTRUCTIONS,
     FaultToleranceRequest,
     FaultToleranceResult,
+    WorkerRecoveryResult,
 )
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
@@ -482,10 +483,19 @@ class EngineCoreSentinel:
         local_error: Exception | None = None
         try:
             self._reinit_groups(ft_request)
-            engine.model_executor.collective_rpc(
+            results = engine.model_executor.collective_rpc(
                 "handle_ft_command", args=(ft_request,)
             )
             self._drain_batch_queue()
+            if ft_request.instruction == "retry" and any(
+                isinstance(result, WorkerRecoveryResult) and result.reset_prefix_cache
+                for result in results
+            ):
+                if not ft_request.params.get("abort", False):
+                    raise RuntimeError(
+                        "Worker-requested prefix reset requires abort=True"
+                    )
+                self._reset_prefix_cache_after_recovery()
         except Exception as exc:
             local_error = exc
 
@@ -509,6 +519,19 @@ class EngineCoreSentinel:
         if local_error is not None:
             raise local_error
         raise RuntimeError("[FT] Recovery vote failed")
+
+    def _reset_prefix_cache_after_recovery(self) -> None:
+        scheduler = cast(Scheduler, self.engine.scheduler)
+        if scheduler.defer_block_free:
+            # Recovery stopped old writes, including CoW holds one step ahead.
+            scheduler.processed_step_seq = scheduler.sched_step_seq = max(
+                scheduler.processed_step_seq,
+                scheduler.sched_step_seq,
+                max((fence for fence, _ in scheduler.deferred_frees), default=0),
+            )
+            scheduler._drain_deferred_frees()
+        if not scheduler.reset_prefix_cache():
+            raise RuntimeError("Failed to reset prefix cache after worker recovery")
 
     def _mark_healthy(self, ft_request: FaultToleranceRequest) -> FaultToleranceResult:
         self.status_type = EngineStatusType.HEALTHY
