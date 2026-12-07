@@ -16,6 +16,16 @@ class FaultToleranceResult(msgspec.Struct):
     reason: str | None = None
 
 
+class WorkerRecoveryResult(msgspec.Struct):
+    """Actions requested after worker recovery has quiesced old device writes.
+
+    Returning None remains valid for workers that need no post-recovery action.
+    Prefix reset requires retry with abort=True; it applies to this engine's DP.
+    """
+
+    reset_prefix_cache: bool = False
+
+
 class FaultToleranceRequest(msgspec.Struct):
     instruction: str
     params: dict[str, Any]
