@@ -1431,7 +1431,7 @@ class AsyncLLM(EngineClient):
             await self._scale_elastic_ep(new_data_parallel_size, drain_timeout)
 
     async def _scale_elastic_ep(
-        self, new_data_parallel_size: int, drain_timeout: int = 300
+        self, new_data_parallel_size: int, drain_timeout: int
     ) -> None:
         parallel_config = self.vllm_config.parallel_config
         old_data_parallel_size = len(self.engine_core.live_dp_ranks)
@@ -1442,7 +1442,8 @@ class AsyncLLM(EngineClient):
             )
             return
 
-        # Recreate stat loggers before new engines start sending stats.
+        # recreate stat loggers before the new engines start: they send
+        # scheduler stats as soon as they come up.
         if new_data_parallel_size > old_data_parallel_size and self.log_stats:
             # TODO(rob): fix this after talking with Ray team.
             # This resets all the prometheus metrics since we
@@ -1512,7 +1513,7 @@ class AsyncLLM(EngineClient):
                         target = await asyncio.to_thread(
                             self.engine_core.prepare_ft_scale_up, request
                         )
-                        await self._scale_elastic_ep(target)
+                        await self._scale_elastic_ep(target, 300)
                     else:
                         result = await self.engine_core.handle_fault(request)
             except Exception as exc:
