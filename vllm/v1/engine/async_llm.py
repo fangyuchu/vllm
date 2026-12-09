@@ -1393,13 +1393,23 @@ class AsyncLLM(EngineClient):
 
     async def wait_for_requests_to_drain(self, drain_timeout: int = 300):
         """Wait for all requests to be drained."""
+        parallel_config = self.vllm_config.parallel_config
+        if (
+            parallel_config.data_parallel_external_lb
+            and len(self.engine_core.live_dp_ranks) < parallel_config.data_parallel_size
+        ):
+            # Survivors keep stepping dummy batches until the topology commits.
+            requests_pending = self.get_num_unfinished_requests
+        else:
+            requests_pending = self.engine_core.dp_engines_running
+
         start_time = time.time()
         while time.time() - start_time < drain_timeout:
-            if not self.engine_core.dp_engines_running():
-                logger.info("Engines are idle, requests have been drained")
+            if not requests_pending():
+                logger.info("Requests have been drained")
                 return
 
-            logger.info("Engines are still running, waiting for requests to drain...")
+            logger.info("Waiting for remaining requests to drain before scaling...")
             await asyncio.sleep(1)  # Wait 1 second before checking again
 
         raise TimeoutError(

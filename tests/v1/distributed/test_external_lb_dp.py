@@ -109,7 +109,8 @@ def test_external_elastic_ep_calculates_target_expert_redundancy():
             for rank in range(4)
         ),
         (0, [0, 1, 2, 3], 3, "cannot retain all model experts"),
-        (1, [1, 3], 1, "sparse"),
+        (0, [0, 1, 2], 2, "Planned scale-down after fault recovery"),
+        (1, [1, 3], 1, "Planned scale-down after fault recovery"),
         (1, [1, 3], 3, "Restore at least 4"),
     ],
 )
@@ -128,7 +129,9 @@ async def test_reject_invalid_topology_before_bootstrap(
                 elastic_ep_max_dp_size=4,
                 data_parallel_master_ip="127.0.0.1",
                 _coord_store_port=12345,
-                eplb_config=SimpleNamespace(num_redundant_experts=0),
+                eplb_config=SimpleNamespace(
+                    num_redundant_experts=128 if len(live_ranks) < 4 else 0
+                ),
             ),
         ),
     )

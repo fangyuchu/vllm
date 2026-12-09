@@ -748,16 +748,13 @@ class ExternalElasticEPScaleCoordinator:
             f"new_data_parallel_size {new_data_parallel_size} must be "
             f"different from cur_data_parallel_size {cur_data_parallel_size}"
         )
-        if (
-            new_data_parallel_size < cur_data_parallel_size
-            and existing_dp_ranks != list(range(cur_data_parallel_size))
-        ):
-            raise ValueError(
-                "Planned scale-down with sparse surviving ranks is not supported; "
-                "restore the full topology first."
-            )
         scale_up = new_data_parallel_size > cur_data_parallel_size
-        if scale_up and cur_data_parallel_size < original_size:
+        if cur_data_parallel_size < original_size:
+            if not scale_up:
+                raise ValueError(
+                    "Planned scale-down after fault recovery requires restoring "
+                    "the full topology first."
+                )
             if new_data_parallel_size < original_size:
                 raise ValueError(
                     f"Restore at least {original_size} DP ranks after a fault."
