@@ -22,6 +22,7 @@ from vllm.utils.import_utils import has_nixl_ep
 from vllm.utils.network_utils import get_open_port
 
 MODEL_NAME = os.getenv("MODEL_NAME", "Qwen/Qwen3-30B-A3B")
+DCP_MODEL_NAME = os.getenv("DCP_MODEL_NAME", "/data1/models/DeepSeek-V2-Lite-Chat")
 
 # Fault-detection timeout budget:
 # - CPU: Gloo DP allreduce timeout (30s) detects the dead peer.
@@ -38,6 +39,7 @@ NUM_REDUNDANT_EXPERTS = 64
 # is expected to finish well within this deadline; the busy-loop wrapper
 # itself waits engine_recovery_timeout_sec (120s) before giving up.
 SCALE_DOWN_DEADLINE_S = 20
+CP_SCALE_DOWN_DEADLINE_S = 120
 
 
 # Patches ``gpu.dp_utils.sync_cudagraph_and_dp_padding`` to raise on ``rank``
@@ -58,6 +60,11 @@ if _SPEC:
     _ARMED = [False]
 
     def _arm():
+        # Ensure dp_utils is patched at arm time as well. DCP startup can load
+        # dp_utils through paths where the import hook has already run.
+        from vllm.v1.worker.gpu import dp_utils
+
+        _patch(dp_utils)
         _ARMED[0] = True
 
     def _patch(m):
@@ -147,16 +154,21 @@ def _ft_server_args(extra_args: list[str] | None = None) -> list[str]:
     ]
 
 
-def _ft_manager(extra_args: list[str] | None = None, dp_size: int = 2):
+def _ft_manager(
+    extra_args: list[str] | None = None,
+    dp_size: int = 2,
+    tp_size: int = 1,
+    model_name: str = MODEL_NAME,
+):
     """Build the shared DP+EP fault-tolerant server topology (one engine/server)."""
     from tests.v1.distributed.test_external_lb_dp import ExternalLBServerManager
 
     return ExternalLBServerManager(
-        MODEL_NAME,
+        model_name,
         dp_size,
         api_server_count=1,  # FT requires a single API server per engine
         base_server_args=_ft_server_args(extra_args),
-        tp_size=1,
+        tp_size=tp_size,
     )
 
 
@@ -170,10 +182,10 @@ def _server_for_rank(servers, rank: int):
     raise AssertionError(f"no server found for DP rank {rank}")
 
 
-def _complete(client):
+def _complete(client, model_name: str = MODEL_NAME):
     """Issue the one standard completion the tests use everywhere."""
     return client.completions.create(
-        model=MODEL_NAME,
+        model=model_name,
         prompt="Hello, my name is",
         max_tokens=5,
         temperature=0.0,
@@ -225,13 +237,15 @@ def _get_ft_status(server) -> dict:
     return resp.json()
 
 
-def _assert_serving_and_healthy(servers) -> None:
+def _assert_serving_and_healthy(
+    servers, model_name: str = MODEL_NAME
+) -> None:
     """Wait until every engine is healthy, then serve one request per server."""
     healthy = _wait_for_engines(
         list(servers), match_key="status", match_values={"healthy"}
     )
     assert all(healthy), healthy
-    _in_parallel(lambda s: _complete(s.get_client()), servers)
+    _in_parallel(lambda s: _complete(s.get_client(), model_name), servers)
 
 
 def _apply_ft(
@@ -265,7 +279,12 @@ def _arm_ft_injection(servers) -> None:
         assert resp.status_code == 200, resp.text
 
 
-def _kill_server_process(server, process_name: str) -> None:
+def _kill_server_process(
+    server,
+    process_name: str,
+    expected_count: int = 1,
+    process_index: int = 0,
+) -> None:
     """SIGKILL one named child process, leaving the API server alive."""
     processes = []
     for p in psutil.Process(server.proc.pid).children(recursive=True):
@@ -274,8 +293,11 @@ def _kill_server_process(server, process_name: str) -> None:
         with contextlib.suppress(psutil.ZombieProcess, psutil.NoSuchProcess):
             if process_name in " ".join(p.cmdline()):
                 processes.append(p)
-    assert len(processes) == 1, f"expected 1 {process_name} proc, found: {processes}"
-    processes[0].kill()
+    assert len(processes) == expected_count, (
+        f"expected {expected_count} {process_name} procs, found: {processes}"
+    )
+    assert 0 <= process_index < len(processes)
+    processes[process_index].kill()
 
 
 def _wait_for_engines(
@@ -307,7 +329,7 @@ def _wait_for_engines(
 
 
 @contextlib.contextmanager
-def _driving(*servers):
+def _driving(*servers, model_name: str = MODEL_NAME):
     """Pump completions at each server in the background for the block's duration.
 
     Keeps every engine stepping into its failed component so a fault surfaces.
@@ -319,7 +341,7 @@ def _driving(*servers):
         client = server.get_client()
         while not stop.is_set():
             with contextlib.suppress(Exception):
-                _complete(client)
+                _complete(client, model_name)
             time.sleep(0.2)
 
     threads = [threading.Thread(target=_drive, args=(s,), daemon=True) for s in servers]
@@ -352,6 +374,7 @@ def _servers_by_rank(servers, dp_size: int) -> dict[int, RemoteOpenAIServer]:
 def _drive_to_faulted(
     servers_by_rank: dict[int, RemoteOpenAIServer],
     match_values: set[str],
+    model_name: str = MODEL_NAME,
 ) -> dict[int, dict[str, Any]]:
     """Drive every engine until each reports a matching fault status.
 
@@ -360,7 +383,7 @@ def _drive_to_faulted(
     """
     ranks = sorted(servers_by_rank)
     all_servers = [servers_by_rank[r] for r in ranks]
-    with _driving(*all_servers):
+    with _driving(*all_servers, model_name=model_name):
         statuses = _wait_for_engines(
             all_servers, match_key="status", match_values=match_values
         )
@@ -552,6 +575,131 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path):
             f"  Tolerance:   {ACCURACY_TOL:.3f}"
         )
 
+
+
+@pytest.mark.skipif(not has_nixl_ep(), reason="Requires nixl_ep all2all backend")
+@multi_gpu_test(num_gpus=4)
+def test_scale_down_recovers_with_dcp():
+    """Remove one DP replica while the survivor keeps TP=2 and DCP=2."""
+    eplb_args = [
+        "--enable-eplb",
+        "--eplb-config.num_redundant_experts",
+        "128",
+        "--decode-context-parallel-size",
+        "2",
+        "--attention-backend",
+        "FLASHMLA",
+    ]
+    dp_size = 2
+    tp_size = 2
+    victim_rank = 0
+
+    with _ft_manager(
+        eplb_args,
+        dp_size=dp_size,
+        tp_size=tp_size,
+        model_name=DCP_MODEL_NAME,
+    ) as servers:
+        assert len(servers) == dp_size
+        servers_by_rank = _servers_by_rank(servers, dp_size)
+        victim = servers_by_rank[victim_rank]
+        survivor = servers_by_rank[1 - victim_rank]
+        for _, server_args in servers:
+            dcp_index = server_args.index("--decode-context-parallel-size")
+            assert int(server_args[dcp_index + 1]) == 2
+
+        _assert_serving_and_healthy(
+            list(servers_by_rank.values()),
+            model_name=DCP_MODEL_NAME,
+        )
+        _kill_server_process(
+            victim,
+            "Worker",
+            expected_count=tp_size,
+            process_index=tp_size - 1,
+        )
+        faulted = _drive_to_faulted(
+            servers_by_rank,
+            match_values={"dead", "unhealthy"},
+            model_name=DCP_MODEL_NAME,
+        )
+        assert faulted[victim_rank]["status"] == "dead", faulted[victim_rank]
+
+        round_id = str(uuid.uuid4())
+        _apply_ft(
+            survivor,
+            "scale_down",
+            {
+                "removed_dp_ranks": [victim_rank],
+                "dp_store_port": get_open_port(),
+                "dp_master_ip": "127.0.0.1",
+            },
+            request_id=round_id,
+        )
+
+        recovered = _wait_for_engines(
+            [survivor],
+            match_key="status",
+            match_values={"healthy"},
+            deadline_s=CP_SCALE_DOWN_DEADLINE_S,
+        )[0]
+        assert recovered is not None, (
+            f"survivor did not recover DCP scale_down within "
+            f"{CP_SCALE_DOWN_DEADLINE_S}s"
+        )
+        completion = _complete(survivor.get_client(), DCP_MODEL_NAME)
+        assert completion.choices[0].text
+
+
+@pytest.mark.skipif(not has_nixl_ep(), reason="Requires nixl_ep all2all backend")
+@multi_gpu_test(num_gpus=4)
+def test_injected_fault_retry_recovers_with_dcp(monkeypatch, tmp_path):
+    """Raise in one DCP worker, drive both engines UNHEALTHY, then retry."""
+    _install_fault_injection(monkeypatch, tmp_path, rank=1)
+    dcp_args = [
+        "--decode-context-parallel-size",
+        "2",
+        "--attention-backend",
+        "FLASHMLA",
+    ]
+    dp_size = 2
+    tp_size = 2
+    faulted_rank = 1
+
+    with _ft_manager(
+        dcp_args,
+        dp_size=dp_size,
+        tp_size=tp_size,
+        model_name=DCP_MODEL_NAME,
+    ) as servers:
+        assert len(servers) == dp_size
+        servers_by_rank = _servers_by_rank(servers, dp_size)
+        for _, server_args in servers:
+            dcp_index = server_args.index("--decode-context-parallel-size")
+            assert int(server_args[dcp_index + 1]) == 2
+
+        _assert_serving_and_healthy(
+            list(servers_by_rank.values()),
+            model_name=DCP_MODEL_NAME,
+        )
+        _arm_ft_injection(list(servers_by_rank.values()))
+        faulted = _drive_to_faulted(
+            servers_by_rank,
+            match_values={"unhealthy"},
+            model_name=DCP_MODEL_NAME,
+        )
+        assert faulted[faulted_rank].get("fault_info"), faulted[faulted_rank]
+
+        round_id = str(uuid.uuid4())
+        for server in servers_by_rank.values():
+            _apply_ft(server, "retry", {"abort": True}, request_id=round_id)
+
+        _assert_serving_and_healthy(
+            list(servers_by_rank.values()),
+            model_name=DCP_MODEL_NAME,
+        )
+        completion = _complete(servers_by_rank[0].get_client(), DCP_MODEL_NAME)
+        assert completion.choices[0].text
 
 @pytest.mark.skipif(not has_nixl_ep(), reason="Requires nixl_ep all2all backend")
 @multi_gpu_test(num_gpus=4)
