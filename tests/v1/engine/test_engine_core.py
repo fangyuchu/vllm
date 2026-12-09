@@ -795,17 +795,23 @@ def test_dp_sync_interval_idle_pause_consensus_on_first_step(monkeypatch):
 
 @pytest.mark.parametrize("shutdown_state", list(EngineShutdownState))
 @pytest.mark.parametrize("has_unfinished", [False, True])
-def test_ft_scale_down_stops_idle_batches_on_shutdown(
-    monkeypatch, shutdown_state, has_unfinished
+@pytest.mark.parametrize("peer_running", [False, True])
+def test_ft_scale_down_requires_shutdown_consensus(
+    monkeypatch, shutdown_state, has_unfinished, peer_running
 ):
-    """Shutdown stops idle batches but still waits for other ranks' requests."""
+    """Keep stepping until all ranks request shutdown and requests drain."""
     core, _ = _cadenced_dp_engine_core(monkeypatch, [(has_unfinished, False)])
     core.enable_fault_tolerance = True
     core.ft_sentinel = MagicMock(coordinator_disabled=True)
     core.shutdown_state = shutdown_state
+    monkeypatch.setattr(
+        ParallelConfig,
+        "has_unfinished_dp",
+        staticmethod(lambda group, running: running or peer_running),
+    )
 
     assert core._has_global_unfinished_reqs(False) is (
-        shutdown_state == EngineShutdownState.RUNNING or has_unfinished
+        shutdown_state == EngineShutdownState.RUNNING or peer_running or has_unfinished
     )
 
 

@@ -3019,10 +3019,11 @@ class DPEngineCoreProc(EngineCoreProc):
         elif (
             self.enable_fault_tolerance
             and self.ft_sentinel.coordinator_disabled
-            and self.is_running()
+            and not has_unfinished
         ):
-            # Keep stepping without a coordinator while serving.
-            return True
+            # Without a coordinator, idle ranks keep stepping until all agree
+            # to shut down.
+            return ParallelConfig.has_unfinished_dp(self.dp_group, self.is_running())
 
         return has_unfinished
 
