@@ -9,6 +9,7 @@ from torch.distributed import TCPStore
 from vllm.config import set_current_vllm_config
 from vllm.config.utils import hash_config_cached
 from vllm.distributed import (
+    get_dcp_group,
     get_dp_group,
     get_ep_group,
     get_eplb_group,
@@ -118,7 +119,12 @@ class WorkerSentinel:
         if timeout_seconds is None:
             return
         timeout = timedelta(seconds=timeout_seconds)
-        groups = [get_dp_group(), get_tp_group(), get_pp_group()]
+        groups = [
+            get_dp_group(),
+            get_dcp_group(),
+            get_tp_group(),
+            get_pp_group(),
+        ]
         if parallel_config.enable_expert_parallel:
             groups.append(get_ep_group())
         if parallel_config.enable_eplb:
@@ -185,6 +191,17 @@ class WorkerSentinel:
                 f"ft_tp_port_{round_key}_{dp_group_rank}_{pp_rank}",
                 tp_group.rank_in_group,
                 tp_group.world_size,
+                timeout=self.worker.parallel_config.cpu_distributed_timeout,
+            )
+        if self.worker.parallel_config.decode_context_parallel_size > 1:
+            dcp_group = get_dcp_group()
+            pp_rank = get_pp_group().rank_in_group
+            _reinit_cpu_group(
+                dcp_group,
+                store,
+                f"ft_dcp_port_{round_key}_{dp_group_rank}_{pp_rank}",
+                dcp_group.rank_in_group,
+                dcp_group.world_size,
                 timeout=self.worker.parallel_config.cpu_distributed_timeout,
             )
 
