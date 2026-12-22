@@ -11,6 +11,28 @@ from vllm.distributed.device_communicators.all2all import (
     _NixlEPBufferState,
 )
 from vllm.distributed.elastic_ep import elastic_execute
+from vllm.distributed.elastic_ep.expert_rejoin import build_rejoin_mapping
+
+
+@pytest.mark.parametrize("joining", [[0], [2], [0, 2]])
+def test_rejoin_only_fills_inactive_expert_slots(joining):
+    existing = sorted(set(range(4)).difference(joining))
+    old = torch.full((2, 4, 2), -1)
+    old[:, existing] = torch.tensor(
+        [[[0, 1], [2, 3], [0, 2]], [[2, 0], [1, 3], [2, 1]]]
+    )[:, : len(existing)]
+    snapshot = old.clone()
+    new = build_rejoin_mapping(old.flatten(1), existing, 4, 4).view_as(old)
+    assert torch.equal(old, snapshot)
+    assert torch.equal(new[:, existing], old[:, existing])
+    for layer in new:
+        assert layer.flatten().bincount().tolist() == [2, 2, 2, 2]
+
+
+@pytest.mark.parametrize("slots", [[0, 1, 0, -1], [0, 0, -1, -1], [0, -1, -1, -1]])
+def test_rejoin_rejects_inconsistent_placement(slots):
+    with pytest.raises(ValueError):
+        build_rejoin_mapping(torch.tensor([slots]), [0], 2, 2)
 
 
 def test_nixl_ep_reconnects_failed_rank_slots_before_commit(monkeypatch):

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
+import time
 import weakref
 from collections.abc import Generator, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -26,6 +27,10 @@ from vllm.distributed import (
     get_tp_group,
     get_world_group,
 )
+from vllm.distributed.elastic_ep.expert_rejoin import (
+    PreparedRejoin,
+    build_rejoin_mapping,
+)
 from vllm.distributed.elastic_ep.standby_state import (
     create_standby_groups,
     get_standby_dp_group,
@@ -37,6 +42,7 @@ from vllm.distributed.elastic_ep.standby_state import (
 from vllm.distributed.eplb.eplb_communicator import (
     EplbCommunicator,
 )
+from vllm.distributed.eplb.rebalance_execute import rearrange_expert_weights_inplace
 from vllm.distributed.parallel_state import (
     GroupCoordinator,
     _replace_active_groups,
@@ -56,6 +62,7 @@ from vllm.model_executor.warmup.flashinfer_autotune_cache import (
 from vllm.model_executor.warmup.kernel_warmup import kernel_warmup
 from vllm.platforms import current_platform
 from vllm.utils import is_moe_layer
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.v1.engine import ReconfigureDistributedRequest, ReconfigureRankType
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
@@ -64,6 +71,7 @@ from vllm.v1.worker.workspace import lock_workspace, unlock_workspace
 
 logger = init_logger(__name__)
 _EXISTING_DP_RANKS_KEY = "eep_existing_dp_ranks"
+_REJOIN_KEY = "eep_expert_rejoin"
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
@@ -122,6 +130,8 @@ def broadcast_expert_mapping(
 
 
 class ElasticEPScalingExecutor:
+    _prepared_rejoin: PreparedRejoin | None = None
+
     def __init__(self, worker):
         self.worker_ref = weakref.ref(worker)
         self.reconfig_request = None
@@ -321,6 +331,7 @@ class ElasticEPScalingExecutor:
     ) -> None:
         self._wait_for_group_cleanup()
         self.reconfig_request = reconfig_request
+        self._prepared_rejoin = None
         new_dp_size = reconfig_request.new_data_parallel_size
         active_dp_group = get_dp_group()
         old_dp_size = active_dp_group.world_size - len(active_dp_group.dead_dp_ranks)
@@ -361,11 +372,26 @@ class ElasticEPScalingExecutor:
         if existing is None:
             existing = list(range(old_dp_size))
         self._mapping_source_rank = existing[0]
-        dp_rank = self.worker.vllm_config.parallel_config.data_parallel_rank
+        pc = self.worker.vllm_config.parallel_config
+        dp_rank = pc.data_parallel_rank
+        store = standby_dp_group.tcp_store_group.store
+        restore = (
+            self.reconfig_request.existing_dp_ranks is not None
+            and old_dp_size < new_dp_size == pc.data_parallel_size
+        )
         if dp_rank == self._mapping_source_rank:
-            standby_dp_group.tcp_store_group.store.set(
-                _EXISTING_DP_RANKS_KEY, msgspec.msgpack.encode(existing)
-            )
+            # Publish the decision before releasing joiners on the new store.
+            if (
+                restore
+                and pc.enable_fault_tolerance
+                and pc.all2all_backend == "nixl_ep"
+                and pc.world_size == 1
+                and pc.eplb_config.rebalance
+                and len(self.worker.model_runner.eplb_state.model_states) == 1
+                and current_platform.is_cuda()
+            ):
+                store.set(_REJOIN_KEY, b"1")
+            store.set(_EXISTING_DP_RANKS_KEY, msgspec.msgpack.encode(existing))
         senders = _weight_senders(existing, new_dp_size)
         ranks_to_send = [rank for rank, source in senders.items() if source == dp_rank]
 
@@ -379,6 +405,60 @@ class ElasticEPScalingExecutor:
                 expert_weights=model.expert_weights,
             )
         torch.accelerator.synchronize()
+        if restore:
+            store.wait([_EXISTING_DP_RANKS_KEY])
+            if store.check([_REJOIN_KEY]):
+                self._prepare_rejoin(existing, standby_dp_group, get_standby_ep_group())
+
+    def _prepare_rejoin(
+        self,
+        existing: list[int],
+        dp_group: StatelessGroupCoordinator,
+        ep_group: GroupCoordinator | None,
+    ) -> None:
+        assert ep_group is not None
+        start = time.monotonic()
+        runner = self.worker.model_runner
+        assert runner.eplb_state is not None
+        state = runner.eplb_state.model_states[hash_config_cached(runner.model_config)]
+        survivor = dp_group.rank_in_group in existing
+        communicator = (
+            self._prepared_eplb_communicator if survivor else state.communicator
+        )
+        assert communicator is not None
+        with gpu_sync_allowed():
+            local = state.physical_to_logical_map.cpu()
+        old = dp_group.tcp_store_group.broadcast(local, self._mapping_source_rank)
+        ready = (
+            local.shape == old.shape
+            and len(runner.eplb_state.model_states) == 1
+            and (
+                not survivor or (runner.eep_eplb_suppressed and torch.equal(local, old))
+            )
+        )
+        if not all(dp_group.tcp_store_group.all_gather_obj(ready)):
+            raise RuntimeError("Inconsistent or unfrozen EPLB placement during rejoin")
+        new = build_rejoin_mapping(
+            old, existing, dp_group.world_size, state.logical_replica_count.shape[1]
+        )
+        prepared = PreparedRejoin.stage(new, state)
+        # Unchanged rows are read-only in the EPLB transfer plan. The active
+        # routing tables stay untouched until all workers reach commit.
+        rearrange_expert_weights_inplace(
+            old,
+            new,
+            state.model.expert_weights,
+            state.expert_buffer,
+            ep_group.device_group,
+            communicator,
+        )
+        torch.accelerator.current_stream().synchronize()
+        self._prepared_rejoin = prepared
+        logger.info(
+            "[Elastic EP] Prepared expert rejoin in %.3f s (%d slots filled)",
+            time.monotonic() - start,
+            (old == -1).sum().item(),
+        )
 
     def _warm_target_groups(self, dp_group, ep_group) -> None:
         assert dp_group is not None and ep_group is not None
@@ -638,9 +718,10 @@ class ElasticEPScalingExecutor:
 
     def commit_scale_up(self, is_existing_worker: bool) -> None:
         if is_existing_worker:
-            self.broadcast_expert_mapping()
+            if self._prepared_rejoin is None:
+                self.broadcast_expert_mapping()
             retired_groups = self.switch_and_prepare()
-        else:
+        elif self._prepared_rejoin is None:
             mapping = self.receive_expert_mapping()
             self.worker.model_runner.setup_eplb_from_mapping(mapping)
         if not self._can_reuse_fused_moe_kernel():
@@ -649,7 +730,22 @@ class ElasticEPScalingExecutor:
         elif current_platform.is_rocm():
             # Reuse path skips warm_and_capture; warm the deferred groups here.
             self._warm_target_groups(get_dp_group(), get_ep_group())
-        self._perform_eplb_reshuffle(async_op=True)
+        if self._prepared_rejoin is None:
+            self._perform_eplb_reshuffle(async_op=True)
+        else:
+            runner = self.worker.model_runner
+            eplb_state = runner.eplb_state
+            assert eplb_state is not None
+            state = eplb_state.model_states[hash_config_cached(runner.model_config)]
+            self._prepared_rejoin.commit(state)
+            # The staging stream owns the source tensors. Finish their copies
+            # before releasing them or letting a peer dispatch to this rank.
+            torch.accelerator.current_stream().synchronize()
+            get_dp_group().barrier()
+            eplb_state.expert_rearrangement_step = 0
+            eplb_state.start_async_loop()
+            self._prepared_rejoin = None
+            logger.info("[Elastic EP] Committed expert rejoin without reshuffle")
         if is_existing_worker:
             self._start_group_cleanup(retired_groups)
         # FT survivors must resume the same EPLB collectives as new workers.
@@ -685,8 +781,9 @@ class ElasticEPScalingExecutor:
     def prepare_new_worker(self) -> None:
         dp_group = get_dp_group()
         assert isinstance(dp_group, StatelessGroupCoordinator)
+        store = dp_group.tcp_store_group.store
         existing = msgspec.msgpack.decode(
-            dp_group.tcp_store_group.store.get(_EXISTING_DP_RANKS_KEY),
+            store.get(_EXISTING_DP_RANKS_KEY),
             type=list[int],
         )
         self._mapping_source_rank = existing[0]
@@ -708,6 +805,8 @@ class ElasticEPScalingExecutor:
             expert_weights=expert_weights,
         )
         torch.accelerator.synchronize()
+        if store.check([_REJOIN_KEY]):
+            self._prepare_rejoin(existing, dp_group, get_ep_group())
         if not current_platform.is_rocm():
             self._warm_target_groups(get_dp_group(), get_ep_group())
         if self._can_reuse_fused_moe_kernel():
