@@ -17,7 +17,7 @@ from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import ParallelConfig
 from vllm.config.parallel import EPLBConfig
 from vllm.config.utils import hash_config_cached
-from vllm.distributed.elastic_ep.expert_rejoin import PreparedRejoin
+from vllm.distributed.elastic_ep.ft_scale_up import StagedExpertMapping
 from vllm.distributed.eplb.eplb_state import (
     EplbLayerState,
     EplbModelState,
@@ -106,13 +106,13 @@ def _make_model_state(
     )
 
 
-def test_rejoin_publishes_maps_in_place_only_at_commit():
+def test_ft_scale_up_publishes_maps_in_place_only_at_commit():
     storage = torch.tensor([[0, 1, -1, -1, -1, -1]])
     inverse = torch.tensor([[[0, -1, -1], [1, -1, -1]]])
     counts = torch.ones(1, 2, dtype=torch.long)
     state = _make_model_state(storage[:, :4], inverse, counts, storage)
     state.expert_load_pass.fill_(7)
-    staged = PreparedRejoin.stage(torch.tensor([[0, 1, 1, 0]]), state)
+    staged = StagedExpertMapping.stage(torch.tensor([[0, 1, 1, 0]]), state)
     assert storage.tolist() == [[0, 1, -1, -1, -1, -1]]
     assert counts.tolist() == [[1, 1]]
     assert inverse.tolist() == [[[0, -1, -1], [1, -1, -1]]]

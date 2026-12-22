@@ -9,7 +9,7 @@ import torch
 from vllm.distributed.eplb.eplb_state import EplbModelState, compute_logical_maps
 
 
-def build_rejoin_mapping(
+def build_ft_scale_up_mapping(
     placement: torch.Tensor,
     existing: list[int],
     world_size: int,
@@ -18,11 +18,11 @@ def build_rejoin_mapping(
     """Fill only the physical slots masked by FT scale-down, on the CPU."""
     joining = sorted(set(range(world_size)).difference(existing))
     if not existing or not joining or len(existing) + len(joining) != world_size:
-        raise ValueError("Invalid surviving ranks for expert rejoin")
+        raise ValueError("Invalid surviving ranks for fault-tolerant scale-up")
     result = placement.clone(memory_format=torch.contiguous_format)
     slots = result.view(result.shape[0], world_size, -1)
     if not (slots[:, joining] == -1).all():
-        raise ValueError("Rejoining ranks must have only inactive slots")
+        raise ValueError("Replacement ranks must have only inactive slots")
 
     # Break replica-count ties by alternating source ranks.
     sources = slots[:, existing].transpose(1, 2).flatten(1)
@@ -42,7 +42,7 @@ def build_rejoin_mapping(
 
 
 @dataclass
-class PreparedRejoin:
+class StagedExpertMapping:
     """Compact device maps staged without changing the live routing tables."""
 
     physical: torch.Tensor
@@ -50,12 +50,14 @@ class PreparedRejoin:
     counts: torch.Tensor
 
     @classmethod
-    def stage(cls, placement: torch.Tensor, state: EplbModelState) -> "PreparedRejoin":
+    def stage(
+        cls, placement: torch.Tensor, state: EplbModelState
+    ) -> "StagedExpertMapping":
         logical, counts = compute_logical_maps(
             placement, state.logical_replica_count.shape[1]
         )
         if logical.shape[-1] > state.logical_to_physical_map.shape[-1]:
-            raise ValueError("Rejoin exceeds EPLB replica capacity")
+            raise ValueError("Scale-up exceeds EPLB replica capacity")
         device = state.physical_to_logical_map.device
         return cls(placement.to(device), logical.to(device), counts.to(device))
 

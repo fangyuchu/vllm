@@ -622,10 +622,11 @@ rank. Restore at least the full pre-fault DP size. Resume routing to the new
 ranks once every survivor reports `completed` for this request and the new
 servers pass their health checks.
 
-On CUDA, restoring exactly the pre-fault DP size with one worker per DP rank
-and one rebalanced EPLB model uses a faster rejoin path. During preparation,
-survivors keep serving with their current expert placement. Joining workers
-copy replicas into the vacant slots, preferring experts with fewer replicas.
+On CUDA, fault-tolerant scale-up stages expert replicas during preparation
+when the target matches the pre-fault DP size, each DP rank has one worker,
+and EPLB rebalances a single model. Surviving ranks keep serving with their
+current expert placement. Replacement ranks fill the vacant slots by copying
+experts with the fewest replicas first.
 At commit, workers switch groups and publish the prepared routing tables
 without a global expert reshuffle. Request admission can still pause during
 the switch. Periodic EPLB resumes after commit.
