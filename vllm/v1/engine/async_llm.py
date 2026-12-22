@@ -26,6 +26,7 @@ from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.engine.protocol import EngineClient, StreamingInput
 from vllm.entrypoints.serve.elastic_ep.middleware import (
     get_elastic_ep_rank_retired,
+    get_scaling_elastic_ep,
     set_elastic_ep_rank_retired,
     set_scaling_elastic_ep,
 )
@@ -1544,7 +1545,10 @@ class AsyncLLM(EngineClient):
 
     @property
     def should_keep_api_server_alive(self) -> bool:
-        return get_elastic_ep_rank_retired()
+        return get_elastic_ep_rank_retired() or (
+            get_scaling_elastic_ep()
+            and self.vllm_config.parallel_config.data_parallel_external_lb
+        )
 
     @property
     def dead_error(self) -> BaseException:

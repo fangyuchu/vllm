@@ -1332,6 +1332,12 @@ class AsyncMPClient(MPClient):
                 outputs_queue.put_nowait(e)
             except asyncio.CancelledError:
                 outputs_queue.put_nowait(EngineDeadError())
+            finally:
+                # Startup RPCs can still be waiting when a joining engine exits.
+                for future in utility_results.values():
+                    if not future.done():
+                        future.set_exception(EngineDeadError())
+                utility_results.clear()
 
         resources.output_queue_task = asyncio.create_task(
             process_outputs_socket(), name="EngineCoreOutputQueueTask"
@@ -1833,7 +1839,7 @@ class DPAsyncMPClient(AsyncMPClient):
         await self._get_external_eep_coordinator().commit()
 
     async def abort_external_elastic_ep(self, error: str) -> None:
-        self._get_external_eep_coordinator().abort(error)
+        await self._get_external_eep_coordinator().abort(error)
 
     async def get_external_elastic_ep_status(
         self,
