@@ -214,6 +214,7 @@ class ExternalElasticEPScaleCoordinator:
         self.reconfig_store_ref: Any | None = None
         self.active_epoch: str | None = None
         self.prepared_scale: _PreparedExternalElasticEPScale | None = None
+        self._failed_status: dict[str, str | int | None] | None = None
 
     @staticmethod
     def key(*parts: str | int) -> str:
@@ -314,6 +315,8 @@ class ExternalElasticEPScaleCoordinator:
         return store.get(error_key).decode()
 
     def get_status(self) -> dict[str, str | int | None]:
+        if self._failed_status is not None:
+            return self._failed_status
         store = self._get_reconfig_store()
         current_epoch_key = self.key("current_epoch")
         if not store.check([current_epoch_key]):
@@ -437,6 +440,7 @@ class ExternalElasticEPScaleCoordinator:
             new_data_parallel_master_port=master_ports.pop(),
             new_data_parallel_master_port_list=master_ports,
             coord_store_port=coord_store_port,
+            operation_id=epoch,
         )
 
         bootstrap_key = self.key(epoch, "bootstrap")
@@ -506,6 +510,7 @@ class ExternalElasticEPScaleCoordinator:
 
             if reconfig_store.check(ready_keys):
                 return
+            self.client.ensure_alive()
 
             now = loop.time()
             if now - start > timeout_s:
@@ -524,7 +529,7 @@ class ExternalElasticEPScaleCoordinator:
         scale_up: bool,
         timeout_s: float = 600,
     ) -> None:
-        """Wait until this rank's EngineCore finishes the scale transition."""
+        """Wait for local completion and, on scale-down, rank 0's decision."""
         if not scale_up and dp_rank >= bootstrap.new_data_parallel_size:
             wait_key = self.key(epoch, "shutdown_complete", dp_rank)
             timeout_msg = (
@@ -548,7 +553,14 @@ class ExternalElasticEPScaleCoordinator:
                     error or "External Elastic EP scaling failed on another rank."
                 )
 
-            if reconfig_store.check([wait_key]):
+            if not reconfig_store.check([wait_key]):
+                self.client.ensure_alive()
+            # A retiring engine can exit before a peer fails its commit.
+            elif (
+                scale_up
+                or dp_rank == 0
+                or reconfig_store.check([self.key(epoch, "completed")])
+            ):
                 return
 
             now = loop.time()
@@ -584,6 +596,7 @@ class ExternalElasticEPScaleCoordinator:
                 raise RuntimeError(error)
             if prepared.reconfig_store.check(keys):
                 return
+            self.client.ensure_alive()
             if loop.time() - start > timeout_s:
                 raise TimeoutError(
                     "Timed out waiting for all old ranks to finish external "
@@ -618,12 +631,21 @@ class ExternalElasticEPScaleCoordinator:
                     store, prepared.epoch, ExternalElasticEPScalePhase.FAILED
                 )
 
-    def abort(self, error: str) -> None:
+    async def abort(self, error: str) -> None:
         prepared = self.prepared_scale
         if prepared is not None:
+            # The API may outlive both the engine and the coordination store.
+            target_size = prepared.bootstrap.new_data_parallel_size
+            self._failed_status = {
+                "phase": ExternalElasticEPScalePhase.FAILED.value,
+                "epoch": prepared.epoch,
+                "error": error,
+                "requested_data_parallel_size": target_size,
+            }
             self._publish_error(prepared, RuntimeError(error))
             self._stop_handshake_server(prepared.handshake_server, suppress_errors=True)
             self.prepared_scale = None
+            await asyncio.to_thread(self.client.shutdown)
 
     async def _wait_for_commit_ready(
         self, prepared: _PreparedExternalElasticEPScale, timeout_s: float = 600
@@ -783,6 +805,15 @@ class ExternalElasticEPScaleCoordinator:
                         )
             self.active_reconfig_store = None
             self._stop_handshake_server(handshake_server, suppress_errors=True)
+            if scale_up and epoch is not None and reconfig_store is not None:
+                # The engine may still be waiting for a missing replacement.
+                try:
+                    async with asyncio.timeout(5):
+                        await self.client.call_utility_async(
+                            "abort_prepared_elastic_ep", epoch
+                        )
+                except Exception:
+                    logger.exception("Failed to abort Elastic EP prepare for %s", epoch)
             raise
 
     async def commit(self) -> None:
@@ -848,8 +879,7 @@ class ExternalElasticEPScaleCoordinator:
                 prepared.handshake_server, suppress_errors=False
             )
         except BaseException as e:
-            self._publish_error(prepared, e)
-            self._stop_handshake_server(prepared.handshake_server, suppress_errors=True)
+            await self.abort(str(e) or type(e).__name__)
             raise
         finally:
             self.prepared_scale = None

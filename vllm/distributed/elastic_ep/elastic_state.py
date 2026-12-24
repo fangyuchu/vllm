@@ -312,6 +312,35 @@ class ElasticEPScalingState:
             else self.state == ScaleDownRemainingEngineState.COMPLETE
         )
 
+    def _pending_scale_up_id(self) -> str | None:
+        if (
+            self.state is ScaleUpExistingEngineState.PREPARE
+            and self.new_dp_group is None
+            and self.reconfig_request is not None
+        ):
+            return self.reconfig_request.operation_id
+        return None
+
+    def abort_scale_up_prepare(self, operation_id: str) -> bool:
+        """Discard only a matching scale-up that hasn't started worker prepare."""
+        if not operation_id or operation_id != self._pending_scale_up_id():
+            return False
+
+        # Once _ensure_new_dp_group hands the group to the engine, the same
+        # step starts worker preparation and reuses _prepare_future for it.
+        future = self._prepare_future
+        if future is not None and not future.cancel():
+            # Gloo rendezvous may still be waiting for the missing rank.
+            future.add_done_callback(self._destroy_aborted_dp_group)
+        self._prepare_executor.shutdown(wait=False)
+        return True
+
+    @staticmethod
+    def _destroy_aborted_dp_group(future: Future[Any]) -> None:
+        if future.exception() is None:
+            group, _ = future.result()
+            stateless_destroy_torch_distributed_process_group(group)
+
     def _init_new_dp_group(self) -> tuple[Any, Any]:
         return self.new_parallel_config.stateless_init_dp_group(return_store=True)
 
@@ -326,7 +355,16 @@ class ElasticEPScalingState:
         if not self._prepare_future.done():
             return False
 
-        self.new_dp_group, self.new_dp_store = self._prepare_future.result()
+        try:
+            self.new_dp_group, self.new_dp_store = self._prepare_future.result()
+        except Exception:
+            operation_id = self._pending_scale_up_id()
+            if not operation_id:
+                raise
+            # No worker has been prepared locally. Keep serving on the old group.
+            logger.exception("Failed to initialize the new DP group for scale-up")
+            self.engine_core.abort_prepared_elastic_ep(operation_id)
+            return False
         self._prepare_future = None
         return True
 
