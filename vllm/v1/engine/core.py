@@ -3138,12 +3138,22 @@ class DPEngineCoreProc(EngineCoreProc):
         )
         return state.ready_key
 
-    def abort_prepared_elastic_ep(self, operation_id: str) -> None:
+    def abort_prepared_elastic_ep(self, operation_id: str) -> bool:
+        """Return False only if this operation can no longer be safely aborted."""
         state = self.eep_scaling_state
-        if state is not None and state.abort_scale_up_prepare(operation_id):
-            self.eep_scaling_state = None
-            self.process_input_queue_block = True
-            logger.info("[Elastic EP] Aborted DP group init for %s", operation_id)
+        if (
+            state is None
+            or state.reconfig_request is None
+            or not operation_id
+            or state.reconfig_request.operation_id != operation_id
+        ):
+            return True
+        if not state.abort_scale_up_prepare(operation_id):
+            return False
+        self.eep_scaling_state = None
+        self.process_input_queue_block = True
+        logger.info("[Elastic EP] Aborted DP group init for %s", operation_id)
+        return True
 
     def commit_prepared_elastic_ep(self) -> None:
         state = self.eep_scaling_state

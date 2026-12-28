@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import enum
+import time
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias
@@ -90,6 +91,7 @@ class ElasticEPScalingState:
             max_workers=1, thread_name_prefix="ElasticEPPrepare"
         )
         self._prepare_future: Future[Any] | None = None
+        self._next_dp_group_check = 0.0
         self._new_dp_sync: tuple[object, Any] | None = None
         self.state: EngineState
         if scale_type == "scale_up":
@@ -344,6 +346,21 @@ class ElasticEPScalingState:
     def _init_new_dp_group(self) -> tuple[Any, Any]:
         return self.new_parallel_config.stateless_init_dp_group(return_store=True)
 
+    def _old_ranks_have_dp_group(self, epoch: str) -> bool:
+        # Keep the new group abortable until every old rank has initialized it.
+        size = self.vllm_config.parallel_config.data_parallel_size
+        if size == 1:
+            return True
+        if time.monotonic() < self._next_dp_group_check:
+            return False
+        store = self.engine_core.dp_store
+        ready = ExternalElasticEPScaleCoordinator.key(epoch, "dp_group_ready")
+        if not self._next_dp_group_check:
+            store.set(f"{ready}/{self.engine_core.dp_rank}", b"1")
+        # The idle engine loop can otherwise flood the store while a peer joins.
+        self._next_dp_group_check = time.monotonic() + 0.01
+        return store.check([f"{ready}/{rank}" for rank in range(size)])
+
     def _ensure_new_dp_group(self) -> bool:
         if self.new_dp_group is not None:
             return True
@@ -355,16 +372,35 @@ class ElasticEPScalingState:
         if not self._prepare_future.done():
             return False
 
+        operation_id = self._pending_scale_up_id()
         try:
-            self.new_dp_group, self.new_dp_store = self._prepare_future.result()
-        except Exception:
-            operation_id = self._pending_scale_up_id()
+            group, store = self._prepare_future.result()
+            if operation_id and not self._old_ranks_have_dp_group(operation_id):
+                return False
+        except Exception as exc:
             if not operation_id:
                 raise
-            # No worker has been prepared locally. Keep serving on the old group.
             logger.exception("Failed to initialize the new DP group for scale-up")
             self.engine_core.abort_prepared_elastic_ep(operation_id)
+            parallel = self.vllm_config.parallel_config
+            if parallel._coord_store_port:
+                try:
+                    control_store = get_cached_tcp_store_client(
+                        parallel.data_parallel_master_ip, parallel._coord_store_port
+                    )
+                    error = (
+                        f"DP rank {self.engine_core.dp_rank} failed to initialize "
+                        f"the new DP group: {str(exc) or type(exc).__name__}"
+                    )
+                    control_store.compare_set(
+                        ExternalElasticEPScaleCoordinator.key(operation_id, "error"),
+                        b"",
+                        error.encode(),
+                    )
+                except Exception:
+                    logger.exception("Failed to report DP group initialization failure")
             return False
+        self.new_dp_group, self.new_dp_store = group, store
         self._prepare_future = None
         return True
 

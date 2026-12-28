@@ -5,16 +5,21 @@
 
 import asyncio
 import time
+from unittest.mock import patch
 
 import pytest
+import zmq
 
-from vllm.config import KernelConfig
+from vllm.config import DeviceConfig, KernelConfig, VllmConfig
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.outputs import RequestOutput
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.engine import async_llm as async_llm_module
 from vllm.v1.engine.async_llm import AsyncLLM
+from vllm.v1.engine.core import EngineCoreProc
+from vllm.v1.engine.core_client import AsyncMPClient
 from vllm.v1.engine.exceptions import EngineDeadError
+from vllm.v1.executor.abstract import Executor
 
 MODEL = "hmellor/tiny-random-LlamaForCausalLM"
 TIMEOUT_SEC = 30
@@ -52,6 +57,28 @@ async def _start_long_request(engine: AsyncLLM) -> asyncio.Task:
         return last_output
 
     return asyncio.create_task(drain())
+
+
+@pytest.mark.asyncio
+async def test_engine_death_fails_pending_utility_rpcs(request):
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    addresses = {"input_address": "inproc://in", "output_address": "inproc://out"}
+    with patch("zmq.Socket.poll"), patch("zmq.Socket.recv_multipart") as ready:
+        ready.return_value = (b"\x00\x00", b"")
+        client = AsyncMPClient(config, Executor, False, client_addresses=addresses)
+    request.addfinalizer(client.shutdown)
+
+    pending, cancelled = asyncio.Future(), asyncio.Future()
+    cancelled.cancel()
+    client.utility_results.update({1: pending, 2: cancelled})
+    with client.ctx.socket(zmq.PUSH) as engine:
+        engine.connect(client.output_address)
+        await engine.send(EngineCoreProc.ENGINE_CORE_DEAD)
+        with pytest.raises(EngineDeadError):
+            await asyncio.wait_for(client.get_output_async(), 1)
+    assert isinstance(pending.exception(), EngineDeadError)
+    assert cancelled.cancelled()
+    assert not client.utility_results
 
 
 @pytest.mark.asyncio
