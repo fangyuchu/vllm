@@ -8,6 +8,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AsyncExitStack
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
+from unittest.mock import AsyncMock, Mock
 
 import msgspec
 import openai  # use the official client for correctness check
@@ -18,8 +19,10 @@ import requests
 from tests.utils import RemoteOpenAIServer
 from vllm.distributed.elastic_ep.external_elastic_ep import (
     ExternalElasticEPScaleCoordinator,
+    _PreparedExternalElasticEPScale,
 )
 from vllm.platforms import current_platform
+from vllm.v1.engine import ReconfigureDistributedRequest
 
 if TYPE_CHECKING:
     from vllm.v1.engine.core_client import DPAsyncMPClient
@@ -136,6 +139,33 @@ async def test_external_elastic_ep_late_rank_observes_epoch_error():
 
     with pytest.raises(RuntimeError, match="scale failed"):
         await coordinator._wait_for_bootstrap(store, requested_new_dp_size=3)
+
+
+@pytest.mark.asyncio
+async def test_external_elastic_ep_scale_down_resume_failure():
+    control, store = DictStore({}), DictStore({})
+    bootstrap = ReconfigureDistributedRequest(2, -1, -1, "127.0.0.1", 1, [], 2)
+    barrier = asyncio.Barrier(bootstrap.new_data_parallel_size)
+
+    async def resume():
+        await barrier.wait()
+        raise RuntimeError("resume failed")
+
+    async def commit(rank):
+        client = Mock(pause_scheduler_async=AsyncMock(), call_utility_async=AsyncMock())
+        client.scale_send_socket.send = AsyncMock()
+        client.resume_scheduler_async = resume
+        coordinator = ExternalElasticEPScaleCoordinator(client)
+        coordinator.prepared_scale = _PreparedExternalElasticEPScale(
+            control, store, "op", bootstrap, rank, 3, 0, False, None
+        )
+        event = "shutdown_complete" if rank == 2 else "old_rank_finished"
+        store.set(coordinator.key("op", event, rank), b"1")
+        with pytest.raises(RuntimeError, match="resume failed"):
+            await coordinator.commit()
+
+    await asyncio.wait_for(asyncio.gather(commit(0), commit(1), commit(2)), 5)
+    assert not store.check([ExternalElasticEPScaleCoordinator.key("op", "completed")])
 
 
 class ExternalLBServerManager:
