@@ -31,6 +31,10 @@ from vllm.v1.executor.uniproc_executor import (
     ExecutorWithExternalLauncher,
     UniProcExecutor,
 )
+from vllm.v1.fault_tolerance.engine_core_sentinel import (
+    _format_fault_info,
+    _format_fault_traceback,
+)
 from vllm.v1.outputs import ModelRunnerOutput
 
 
@@ -223,7 +227,12 @@ class _FakeResponseMQ:
     def __init__(self, responses: list[tuple[int, Any, Any]]):
         self._responses = list(responses)
 
+    def readable(self) -> bool:
+        return bool(self._responses)
+
     def dequeue(self, timeout: float | None = None):
+        if not self.readable():
+            raise TimeoutError
         return self._responses.pop(0)
 
 
@@ -301,6 +310,35 @@ def test_collective_rpc_worker_failure_merges_kv_output(enable_ft):
         assert kv.invalid_block_ids == {7}
     else:
         assert aggregator._salvaged_outputs == []
+
+
+@pytest.mark.parametrize("poll", [False, True])
+@pytest.mark.parametrize("failed_rank", [0, 1, None])
+def test_ft_rpc_timeout_preserves_peer_response(poll, failed_rank):
+    """A timeout must preserve a peer's error and KV progress in either order."""
+    executor = _make_failed_step_executor(enable_ft=True)
+    failure, success = executor.response_mqs
+    stalled = _FakeResponseMQ([])
+    peer = success if failed_rank is None else failure
+    executor.response_mqs = [peer, stalled] if failed_rank == 0 else [stalled, peer]
+    aggregator = KVOutputAggregator(expected_finished_count=1)
+    future = executor.collective_rpc(
+        "sample_tokens", non_block=True, kv_output_aggregator=aggregator
+    )
+    if poll:
+        assert not future.poll()
+    with pytest.raises(TimeoutError, match="sample_tokens timed out") as exc:
+        future.result()
+
+    if failed_rank is not None:
+        assert f"Worker {failed_rank}: worker failed" in _format_fault_info(exc.value)
+        assert (
+            f"Worker {failed_rank} traceback:\nworker failed"
+            in _format_fault_traceback(exc.value)
+        )
+    output = aggregator.aggregate([ModelRunnerOutput(req_ids=[])])
+    assert output is not None and output.kv_connector_output is not None
+    assert output.kv_connector_output.finished_recving == {"req1"}
 
 
 @pytest.mark.parametrize("enable_ft", [True, False])

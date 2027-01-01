@@ -611,6 +611,11 @@ nonempty `request_id` for each recovery round and send the same ID to every
 engine in that round. An HTTP 202 response means the instruction was accepted;
 wait until all participating engines report `healthy` before resuming traffic.
 
+For `unhealthy` or `dead` engines, `fault_info` summarizes the original fault
+when available. Request `GET /v1/fault_tolerance/status?include_traceback=true`
+to include `fault_traceback` (up to 16 KiB, with worker stacks first).
+Check `ft_state` and `ft_error` separately for recovery request failures.
+
 Use `retry` when all workers are still alive. To remove a failed DP rank, stop
 routing traffic to it and send `scale_down` to every surviving engine once they
 report `unhealthy`. Include the original rank IDs in `removed_dp_ranks`. If the

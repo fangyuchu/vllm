@@ -557,6 +557,8 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path, target):
 
         # The rank that raised carries the fault info from its own exception.
         assert faulted[faulted_rank].get("fault_info"), faulted[faulted_rank]
+        if target == "dp_sync":
+            assert "FT test fault injection" in faulted[faulted_rank]["fault_info"]
 
         # 4. retry every engine.
         round_id = str(uuid.uuid4())

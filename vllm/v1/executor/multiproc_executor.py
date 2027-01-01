@@ -521,15 +521,17 @@ class MultiprocExecutor(Executor):
         if output_rank is not None:
             response_mqs = (response_mqs[output_rank],)
 
+        enable_ft = self.vllm_config.parallel_config.enable_fault_tolerance
         # Cache per-rank replies already dequeued by non-blocking poll().
         received: list[tuple[WorkerProc.ResponseStatus, Any] | None] = [None] * len(
             response_mqs
         )
 
-        def response_ready() -> bool:
-            for i, mq in enumerate(response_mqs):
+        def poll_responses(start: int = 0) -> None:
+            for i in range(start, len(response_mqs)):
                 if received[i] is not None:
                     continue
+                mq = response_mqs[i]
                 while mq.readable():
                     try:
                         resp_call_id, status, result = mq.dequeue(timeout=0.0)
@@ -539,10 +541,10 @@ class MultiprocExecutor(Executor):
                         continue
                     received[i] = (status, result)
                     break
-            if (
-                not self.vllm_config.parallel_config.enable_fault_tolerance
-                or self.is_failed
-            ):
+
+        def response_ready() -> bool:
+            poll_responses()
+            if not enable_ft or self.is_failed:
                 for r in received:
                     if r is None:
                         return False
@@ -555,44 +557,43 @@ class MultiprocExecutor(Executor):
             responses = []
             failures = []
             worker_tracebacks = []
+            timeout_error: TimeoutError | None = None
 
             for i, mq in enumerate(response_mqs):
-                rank = i if output_rank is None else output_rank
-                if (cached := received[i]) is not None:
-                    status, result = cached
-                else:
-                    while True:
-                        dequeue_timeout = (
-                            None
-                            if deadline is None
-                            else max(0.0, deadline - time.monotonic())
+                while received[i] is None and timeout_error is None:
+                    dequeue_timeout = (
+                        None
+                        if deadline is None
+                        else max(0.0, deadline - time.monotonic())
+                    )
+                    try:
+                        resp_call_id, status, result = mq.dequeue(
+                            timeout=dequeue_timeout
                         )
-                        try:
-                            resp_call_id, status, result = mq.dequeue(
-                                timeout=dequeue_timeout
-                            )
-                        except TimeoutError as e:
-                            cause: Exception = e
-                            if failures:
-                                cause = WorkerRPCError(
-                                    "; ".join(failures), worker_tracebacks
-                                )
+                    except TimeoutError as e:
+                        if not enable_ft or self.is_failed:
                             raise TimeoutError(
                                 f"RPC call to {method} timed out."
-                            ) from cause
-                        if resp_call_id < call_id:
-                            continue
-                        received[i] = (status, result)
+                            ) from e
+                        # A later rank may have failed before this rank stalled.
+                        timeout_error = e
+                        poll_responses(i + 1)
                         break
+                    if resp_call_id >= call_id:
+                        received[i] = (status, result)
 
+                if (reply := received[i]) is None:
+                    continue
+                status, result = reply
                 if status == WorkerProc.ResponseStatus.SUCCESS:
                     responses.append(result)
                     continue
 
                 assert isinstance(result, WorkerFailure)
                 error = result.error
-                worker_traceback = f"Worker {rank} traceback:\n{result.traceback}"
-                enable_ft = self.vllm_config.parallel_config.enable_fault_tolerance
+                rank = i if output_rank is None else output_rank
+                tb = result.traceback.rstrip() or error
+                worker_traceback = f"Worker {rank} traceback:\n{tb}"
                 if not enable_ft or self.is_failed:
                     message = (
                         f"Worker {rank} failed with error '{error}', please check the"
@@ -607,7 +608,7 @@ class MultiprocExecutor(Executor):
                 if result.kv_connector_output is not None:
                     responses.append(result.kv_connector_output)
 
-            if failures:
+            if failures or timeout_error is not None:
                 kv_connector_outputs: list[KVConnectorOutput | None] = []
                 for resp in responses:
                     if isinstance(resp, KVConnectorOutput):
@@ -622,9 +623,15 @@ class MultiprocExecutor(Executor):
                         kv_connector_outputs
                     )
 
+                summary = "; ".join(failures)
+                if timeout_error is not None:
+                    message = f"RPC call to {method} timed out"
+                    if failures:
+                        cause = WorkerRPCError(summary, worker_tracebacks)
+                        raise TimeoutError(f"{message} ({summary}).") from cause
+                    raise TimeoutError(f"{message}.") from timeout_error
                 raise WorkerRPCError(
-                    "One or more workers failed: " + "; ".join(failures),
-                    worker_tracebacks,
+                    "One or more workers failed: " + summary, worker_tracebacks
                 )
 
             return responses[0] if output_rank is not None else responses
